@@ -41,6 +41,8 @@ agent:
   # Use api_demo with PILOT-4 and a trusted, absolute demo_runner path for the Stockroom example.
   # Use queue with the Bruno and frontend runners to admit the three Stockroom fixtures from Todo.
   # In queue mode, set in_progress_state_id to the team's In Progress UUID to claim issues in Linear.
+  # Set inline_demos: true in that queue to verify native Linear video before Human Review.
+  # An absolute publication_runner path enables post-approval effects on the recoverable operator pilot.
   # See README.md#synthetic-linear-to-human-review-pilot.
 codex:
   command: codex --config shell_environment_policy.inherit=all --config 'model="gpt-5.5"' --config model_reasoning_effort=xhigh app-server

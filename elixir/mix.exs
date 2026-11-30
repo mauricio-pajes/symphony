@@ -37,6 +37,8 @@ defmodule SymphonyElixir.MixProject do
           SymphonyElixir.InternalPilotInventory,
           SymphonyElixir.InternalPilotProviders,
           SymphonyElixir.InternalPilotRepository,
+          SymphonyElixir.InternalReviewVideo,
+          SymphonyElixir.InternalPublication,
           SymphonyElixir.Linear.InternalPilot,
           # Exercised by the built CLI and loopback tracker in test/support/operator_pilot.py.
           SymphonyElixir.OperatorCLI,

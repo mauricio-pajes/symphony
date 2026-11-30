@@ -49,6 +49,14 @@ defmodule SymphonyElixir.Linear.InternalPilot do
     }
   }
   """
+  @stage_review """
+  mutation SymphonyPilotStageReview($id: String!, $description: String!) {
+    issueUpdate(id: $id, input: {description: $description}) {
+      success
+      issue { id }
+    }
+  }
+  """
 
   @type item :: %{issue: Issue.t(), state_id: String.t(), team_id: String.t()}
   @type scope :: %{issue_id: String.t(), review_id: String.t(), progress_id: String.t() | nil, tracker: map()}
@@ -94,6 +102,14 @@ defmodule SymphonyElixir.Linear.InternalPilot do
   @spec move_to_review(scope(), String.t() | nil) :: :ok | {:error, term()}
   def move_to_review(%{issue_id: id, review_id: review, tracker: tracker}, description) do
     move(tracker, update_input(id, review, description), "Human Review", :pilot_review_transition_unconfirmed)
+  end
+
+  @spec stage_review(scope(), String.t()) :: :ok | {:error, :pilot_review_stage_unconfirmed}
+  def stage_review(%{issue_id: id, tracker: tracker}, description) do
+    case graphql(tracker, @stage_review, %{id: id, description: description}) do
+      {:ok, %{"issueUpdate" => %{"success" => true, "issue" => %{"id" => ^id}}}} -> :ok
+      _unconfirmed -> {:error, :pilot_review_stage_unconfirmed}
+    end
   end
 
   defp move(tracker, {query, %{id: id, stateId: destination} = vars}, state, unconfirmed) do

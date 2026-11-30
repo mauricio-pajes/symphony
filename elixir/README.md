@@ -567,6 +567,59 @@ operator approval checks the same evidence again before recording Code
 Complete. Real project admission, cross-repository execution, and
 publication remain features of their respective project adapters.
 
+### Native video in the continuous queue
+
+Set `agent.internal_pilot.inline_demos: true` in a Stockroom queue that has
+`in_progress_state_id` configured. The existing demo runner supplies verified
+private MP4 references for the exact candidate. Symphony embeds those
+references in the issue description and observes the normalized editor text
+while the issue remains In Progress. It then moves the issue to Human Review
+with a state-only update. The admission ledger retains the projection and
+can reconcile it after a restart without rerunning the recorder.
+
+Run the restart scenario with Docker and the loopback tracker:
+
+```bash
+python3 test/support/internal_linear_pilot.py --case queue-inline-restart \
+  --socket /path/to/docker.sock --image "$BUSYBOX_IMAGE_ID" --api-image "$PYTHON_IMAGE_ID"
+```
+
+### Approved review publication
+
+After operator approval, the recoverable pilot can invoke a trusted host
+executable at the optional absolute `agent.internal_pilot.publication_runner`
+path. The daemon reads the current review package again and passes the
+approved issue, source revision and repository base/head pairs to the runner
+over stdin. The runner resolves the PRs, reviewers and Jira QA cases from
+host-owned configuration. Agents and issue content have no access to this
+configuration.
+
+The runner supports `observe_pull`, `mark_ready`, `request_reviews`,
+`observe_qa` and `write_qa`. Each response uses
+`{"type":"publication","result":{...}}`. The daemon requests only
+missing reviewers and confirms remote states after each mutation. Before
+attempting the Jira comment, it durably claims that write once. On restart,
+a verified comment completes the pending intent. If Jira still cannot
+confirm an attempted write, the operator must reconcile it before another
+comment can be considered.
+
+`support/code_complete.py` is the reference GitHub and Jira Cloud adapter
+for a trusted project with actual Git commits. Invoke it with an owner-private
+JSON manifest path from the configured executable. The manifest declares
+`linear_issue_id`, `source_revision`, `github.viewer` and
+`github.repositories` keyed by owner/repo with the PR node `id`, `number`
+and `reviewers`.
+The `jira` entry declares `origin`, `issue_id`, `project_id`, `account_id`,
+`email`, `token_file` and `cases`. Each case should describe the test step,
+expected result and relevant URL or reproduction command. The adapter
+requires real Git commit IDs and separate permission for both services.
+The loopback operator pilot uses synthetic heads and a fixture runner.
+
+Run `test/support/publication_pilot.py` with the local Docker socket and
+BusyBox image ID to exercise the approval, remote readback and restart in
+the built daemon. A stale remote head stops publication. Merge and deployment
+stay under manual control.
+
 ### Minimal workflow example
 
 Minimal example:

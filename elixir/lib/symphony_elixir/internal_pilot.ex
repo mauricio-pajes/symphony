@@ -19,6 +19,8 @@ defmodule SymphonyElixir.InternalPilot do
   alias SymphonyElixir.InternalPilotInventory, as: Inventory
   alias SymphonyElixir.InternalPilotProviders, as: Providers
   alias SymphonyElixir.InternalPilotRepository, as: Repository
+  alias SymphonyElixir.InternalPublication
+  alias SymphonyElixir.InternalReviewVideo
   alias SymphonyElixir.Jira.Client, as: Jira
   alias SymphonyElixir.Linear.InternalPilot, as: Linear
   alias SymphonyElixir.{OperatorAccess, OperatorIntake}
@@ -32,6 +34,7 @@ defmodule SymphonyElixir.InternalPilot do
   @demo_modes [:api_demo, :ui_filter, :ui_sort]
   @independent_modes [:multi_agent | @demo_modes]
   @engineering_modes ["engineering_api", "engineering_ui", "engineering_scope"]
+  @pilot_options ~w(implementation demo_runner frontend_runner queue_since in_progress_state_id inline_demos publication_runner)
   @provider_retry_delays [5_000, 15_000]
   @retryable_provider_errors [
     :gemini_pilot_invalid_plan,
@@ -68,6 +71,7 @@ defmodule SymphonyElixir.InternalPilot do
     :demo_runner,
     :frontend_runner,
     :demo_evidence,
+    :effects,
     :item,
     :source,
     :run,
@@ -81,7 +85,6 @@ defmodule SymphonyElixir.InternalPilot do
     :transition_observation_until,
     :recoverable,
     :engineering,
-    :evidence_directory,
     :operator_profile,
     provider_retries: %{},
     history: %{}
@@ -96,18 +99,10 @@ defmodule SymphonyElixir.InternalPilot do
       do: {:ok, %{phase: phase}}
 
   def operator(%__MODULE__{recoverable: true, scope: %{issue_id: id}} = pilot, id, action, params) do
-    scope = journal_scope(pilot)
-
-    with {:ok, item} <- Linear.read(pilot.scope),
-         true <- item.state_id == pilot.scope.review_id,
-         {:ok, %{status: :human_review} = record} <- InternalAdmission.lookup(pilot.journal, scope),
-         {:ok, observed} <- checkpoint_observation(pilot, item),
-         {:ok, run} <- InternalCheckpoint.restore(record, observed),
-         {:ok, restored} <- restore_handoffs(%{pilot | item: item}, run),
-         :ok <- verify_engineering_projection(restored, run),
+    with {:ok, run, observed, _item} <- observe_review_checkpoint(pilot),
          binding when not is_nil(binding) <- InternalWorkflow.review_binding(run) do
       approval_id = approval_id(binding)
-      operator_action(action, params, run, binding, approval_id, {pilot.journal, scope, observed})
+      operator_action(action, params, run, binding, approval_id, {pilot.journal, journal_scope(pilot), observed})
     else
       _stale_or_early -> {:error, :review_package_unconfirmed}
     end
@@ -117,8 +112,9 @@ defmodule SymphonyElixir.InternalPilot do
 
   defp operator_action("status", _params, run, _binding, id, _target), do: {:ok, operator_summary(run, id)}
 
-  defp operator_action("approve", %{"package" => id}, %{phase: :code_complete} = run, _binding, id, _target),
-    do: {:ok, operator_summary(run, id)}
+  defp operator_action("approve", %{"package" => id}, %{phase: phase} = run, _binding, id, _target)
+       when phase in [:code_complete, :review_monitoring, :ready_for_test],
+       do: {:ok, operator_summary(run, id)}
 
   defp operator_action("approve", %{"package" => id}, run, binding, id, {journal, scope, observed}) do
     approval = %{actor: run.owner_id, binding: binding, ref: "operator:" <> id}
@@ -156,7 +152,8 @@ defmodule SymphonyElixir.InternalPilot do
            Map.get(pilot, "implementation", "fixture"),
          true <- configured_runners?(mode, Map.fetch(pilot, "demo_runner"), Map.fetch(pilot, "frontend_runner")),
          {:ok, _since} <- queue_since(mode, Map.get(pilot, "queue_since")),
-         settings = Map.drop(pilot, ["implementation", "demo_runner", "frontend_runner", "queue_since", "in_progress_state_id"]),
+         true <- optional_effects?(mode, pilot),
+         settings = Map.drop(pilot, @pilot_options),
          true <- scoped_settings?(mode, settings),
          %{
            "human_review_state_id" => review,
@@ -214,10 +211,10 @@ defmodule SymphonyElixir.InternalPilot do
         mode: pilot_mode(settings["implementation"]),
         recoverable: OperatorAccess.fixture?(settings),
         engineering: settings["implementation"] in @engineering_modes,
-        evidence_directory: settings["state_directory"],
         operator_profile: config.agent.operator,
         demo_runner: settings["demo_runner"],
         frontend_runner: settings["frontend_runner"],
+        effects: %{inline_demos: settings["inline_demos"] == true, publisher: settings["publication_runner"], attempted: nil},
         queue_since: since
       }
 
@@ -232,7 +229,7 @@ defmodule SymphonyElixir.InternalPilot do
     cond do
       pilot.reason == :pilot_configuration_changed -> pilot
       pinned(config) != pilot.config -> stop(pilot, :pilot_configuration_changed)
-      pilot.reason == :human_review -> pilot
+      pilot.reason in [:human_review, :review_monitoring] -> maybe_publish(pilot, supervisor)
       true -> observe(pilot, supervisor, Linear.read(pilot.scope))
     end
   end
@@ -268,6 +265,11 @@ defmodule SymphonyElixir.InternalPilot do
   def worker_result(%__MODULE__{mode: :scope_fixture, task: %Task{ref: ref}} = pilot, ref, {:scope_assessment, result}, config) do
     Process.demonitor(ref, [:flush])
     accept_scope_assessment(%{pilot | task: nil}, result, config)
+  end
+
+  def worker_result(%__MODULE__{task: %Task{ref: ref}} = pilot, ref, {:publication, result}, config) do
+    Process.demonitor(ref, [:flush])
+    finish_publication(%{pilot | task: nil}, result, config)
   end
 
   def worker_result(%__MODULE__{task: %Task{ref: ref}} = pilot, ref, result, config) do
@@ -393,6 +395,9 @@ defmodule SymphonyElixir.InternalPilot do
         reason = if pilot.engineering, do: :pilot_engineering_review_pending, else: :pilot_review_transition_unconfirmed
         %{pilot | reason: reason}
 
+      {:ok, %{status: :human_review}} when is_binary(pilot.effects.publisher) ->
+        %{pilot | reason: :human_review}
+
       {:ok, _previous} ->
         stop(pilot, :pilot_parked_after_restart)
 
@@ -464,17 +469,50 @@ defmodule SymphonyElixir.InternalPilot do
   end
 
   defp admit_next_queue_issue(queue, supervisor) do
-    tracker = queue.scope.tracker
+    case InternalAdmission.records(queue.journal) do
+      {:ok, records} ->
+        recover_inline_review(queue, records) || admit_queue_candidate(queue, records, supervisor)
 
-    with {:ok, records} <- InternalAdmission.records(queue.journal),
-         {:ok, candidates} <- Tracker.fetch_issues_by_states(Enum.filter(tracker.active_states, &start_state?/1)) do
-      candidates
-      |> Enum.sort_by(&{&1.priority || 5, if(&1.created_at, do: DateTime.to_unix(&1.created_at), else: 0), &1.id})
-      |> Enum.find_value(queue, &queue_candidate(queue, &1, records, supervisor))
-    else
-      _unavailable -> queue
+      {:error, _reason} ->
+        queue
     end
   end
+
+  defp admit_queue_candidate(queue, records, supervisor) do
+    states = Enum.filter(queue.scope.tracker.active_states, &start_state?/1)
+
+    case Tracker.fetch_issues_by_states(states) do
+      {:ok, candidates} ->
+        candidates
+        |> Enum.sort_by(&{&1.priority || 5, if(&1.created_at, do: DateTime.to_unix(&1.created_at), else: 0), &1.id})
+        |> Enum.find_value(queue, &queue_candidate(queue, &1, records, supervisor))
+
+      _unavailable ->
+        queue
+    end
+  end
+
+  defp recover_inline_review(%{effects: %{inline_demos: true}} = queue, records) do
+    Enum.find_value(records, fn
+      {{project, id}, %{status: :review_pending, checkpoint: checkpoint}} ->
+        with true <- project == queue.scope.tracker.project_slug and uuid?(id),
+             false <- Map.has_key?(queue.history, id),
+             {:ok, %{"mode" => mode}} <- InternalReviewVideo.decode(checkpoint),
+             scope = %{queue.scope | issue_id: id},
+             {:ok, item} <- Linear.read(scope) do
+          workspace = Path.join(queue.workspace, "pilot@" <> id)
+          child = %{queue | mode: mode, scope: scope, workspace: workspace, item: item, history: %{}}
+          finish_queue_run(queue, publish_inline_review(child))
+        else
+          _skip -> nil
+        end
+
+      _other ->
+        nil
+    end)
+  end
+
+  defp recover_inline_review(_queue, _records), do: nil
 
   defp queue_candidate(queue, issue, records, supervisor) do
     scope = %{queue.scope | issue_id: issue.id}
@@ -592,6 +630,7 @@ defmodule SymphonyElixir.InternalPilot do
   defp running_phase(%{prepared: nil, run: %{phase: :planning}}), do: {:gemini, "Gemini is planning"}
   defp running_phase(%{prepared: nil, run: %{phase: :implementation}}), do: {:codex, "Codex is preparing the implementation"}
   defp running_phase(%{prepared: nil, run: %{phase: :review}}), do: {:claude, "Claude Code is reviewing the diff"}
+  defp running_phase(%{prepared: nil, run: %{phase: :code_complete}}), do: {nil, "Publishing approved review and QA evidence"}
   defp running_phase(%{prepared: nil, mode: :scope_fixture}), do: {:codex, "Codex is assessing the unclear scope"}
 
   defp running_phase(%{prepared: nil, run: %{phase: phase}, mode: :api_demo}) when phase in [:demo, :human_review],
@@ -653,6 +692,9 @@ defmodule SymphonyElixir.InternalPilot do
       end
     end
   end
+
+  defp observe(%{effects: %{inline_demos: true}, reason: :pilot_review_transition_unconfirmed} = pilot, _supervisor, {:ok, item}),
+    do: publish_inline_review(%{pilot | item: item})
 
   defp observe(pilot, supervisor, {:ok, item}) do
     pilot = %{pilot | item: item}
@@ -902,6 +944,22 @@ defmodule SymphonyElixir.InternalPilot do
   defp advance(pilot, {:park, reason}), do: %{pilot | reason: reason}
   defp advance(pilot, :retry), do: stop(pilot, :pilot_retry_requires_inspection)
 
+  defp advance_review(%{effects: %{inline_demos: true}} = pilot) do
+    scope = journal_scope(pilot)
+
+    with {:ok, item} <- Linear.read(pilot.scope),
+         true <- current_source?(pilot, item),
+         {:ok, description} <- review_description(pilot, item),
+         revision = pilot.run.artifact.revision,
+         intent = InternalReviewVideo.encode(pilot.scope, item, pilot.mode, revision, description),
+         {:ok, _decoded} <- InternalReviewVideo.decode(intent),
+         :ok <- InternalAdmission.stage_review(pilot.journal, scope, {pilot.run.run_id, pilot.run.generation}, intent) do
+      publish_inline_review(%{pilot | item: item})
+    else
+      _unconfirmed -> %{pilot | reason: :pilot_review_source_changed}
+    end
+  end
+
   defp advance_review(pilot) do
     # Park first and re-read before the sole mutation attempt.
     with {:ok, item} <- Linear.read(pilot.scope),
@@ -922,6 +980,32 @@ defmodule SymphonyElixir.InternalPilot do
       end
     else
       _changed -> %{pilot | reason: :pilot_review_source_changed}
+    end
+  end
+
+  defp publish_inline_review(pilot) do
+    scope = journal_scope(pilot)
+
+    with {:ok, %{status: :review_pending, checkpoint: checkpoint} = record} <- InternalAdmission.lookup(pilot.journal, scope),
+         {:ok, %{"revision" => revision, "mode" => mode} = intent} <- InternalReviewVideo.decode(checkpoint),
+         true <- mode == pilot.mode,
+         current? = fn -> inline_candidate_current?(pilot, record.workspace_id, revision) end,
+         {:ok, item} <- InternalReviewVideo.publish(pilot.scope, intent, current?),
+         :ok <- confirm_review_record(pilot, scope, record) do
+      log(pilot, "confirmed native demo and state=Human Review")
+      %{pilot | item: item, reason: :human_review}
+    else
+      {:error, reason} -> %{pilot | reason: reason}
+      _unconfirmed -> %{pilot | reason: :pilot_review_evidence_unconfirmed}
+    end
+  end
+
+  defp inline_candidate_current?(pilot, workspace_id, revision) do
+    with {:ok, ^workspace_id} <- Worker.workspace_id(pilot.worker, pilot.workspace),
+         {:ok, %{revision: ^revision}} <- Repository.artifact(pilot.workspace, pilot.mode) do
+      true
+    else
+      _changed -> false
     end
   end
 
@@ -971,6 +1055,54 @@ defmodule SymphonyElixir.InternalPilot do
 
   defp verify_review_observation(_pilot, _record), do: {:error, :pilot_review_evidence_unconfirmed}
 
+  defp observe_review_checkpoint(pilot) do
+    with {:ok, item} <- Linear.read(pilot.scope),
+         true <- item.state_id == pilot.scope.review_id,
+         {:ok, %{status: :human_review} = record} <- InternalAdmission.lookup(pilot.journal, journal_scope(pilot)),
+         {:ok, observed} <- checkpoint_observation(pilot, item),
+         {:ok, run} <- InternalCheckpoint.restore(record, observed),
+         {:ok, restored} <- restore_handoffs(%{pilot | item: item}, run),
+         :ok <- verify_engineering_projection(restored, run) do
+      {:ok, run, observed, item}
+    else
+      _unconfirmed -> {:error, :review_package_unconfirmed}
+    end
+  end
+
+  defp maybe_publish(%{effects: %{publisher: runner, attempted: nil}, task: nil} = pilot, supervisor)
+       when is_binary(runner) do
+    case observe_review_checkpoint(pilot) do
+      {:ok, %{phase: :code_complete, qa_feedback: nil, publication: %{id: id}} = run, _observed, item} ->
+        task =
+          Task.Supervisor.async_nolink(supervisor, fn ->
+            {:publication, InternalPublication.run(run, pilot.workspace, runner, pilot.journal.root)}
+          end)
+
+        log(pilot, "started publication for approved package")
+        effects = %{pilot.effects | attempted: id}
+        %{pilot | run: run, item: item, task: task, started_at: DateTime.utc_now(), effects: effects, prepared: nil}
+
+      _unconfirmed ->
+        pilot
+    end
+  end
+
+  defp maybe_publish(pilot, _supervisor), do: pilot
+
+  defp finish_publication(pilot, {:ok, observation}, config) do
+    with true <- pinned(config) == pilot.config,
+         {:ok, _run, current, item} <- observe_review_checkpoint(pilot),
+         event = {:published, observation},
+         {:ok, next} <- InternalCheckpoint.transition(pilot.journal, journal_scope(pilot), current, event) do
+      log(pilot, "confirmed reviewers and Jira QA evidence")
+      %{pilot | run: next, item: item, reason: :review_monitoring}
+    else
+      _unconfirmed -> %{pilot | reason: :publication_package_unconfirmed}
+    end
+  end
+
+  defp finish_publication(pilot, {:error, reason}, _config), do: %{pilot | reason: reason}
+
   defp verify_engineering_projection(%{engineering: true} = pilot, run) do
     body = pilot.item.issue.description
 
@@ -995,6 +1127,7 @@ defmodule SymphonyElixir.InternalPilot do
       provider = if pilot.mode in @independent_modes, do: Providers.evidence(pilot.plan, pilot.review), else: ""
       evidence = if pilot.engineering, do: "\nEvidence SHA-256: " <> pilot.run.demo_ref <> "\n", else: ""
       original = if pilot.engineering, do: String.trim(description), else: description
+      demo = if pilot.effects.inline_demos, do: InternalReviewVideo.embed(demo), else: demo
       {:ok, Repository.review_description(original, artifact, provider <> demo <> evidence, pilot.mode)}
     else
       _unverified -> {:error, :codex_pilot_unverified_artifact}
@@ -1255,13 +1388,13 @@ defmodule SymphonyElixir.InternalPilot do
     end
   end
 
-  defp save_evidence(pilot, kind, evidence), do: Evidence.put(pilot.evidence_directory, pilot.run, kind, evidence)
+  defp save_evidence(pilot, kind, evidence), do: Evidence.put(pilot.journal.root, pilot.run, kind, evidence)
 
   defp evidence(pilot, run, kind, ref),
-    do: Evidence.fetch(pilot.evidence_directory, run, kind, ref)
+    do: Evidence.fetch(pilot.journal.root, run, kind, ref)
 
   defp restore_handoffs(%{engineering: true} = pilot, run) do
-    with {:ok, handoffs} <- Evidence.handoffs(pilot.evidence_directory, run), do: {:ok, struct!(pilot, handoffs)}
+    with {:ok, handoffs} <- Evidence.handoffs(pilot.journal.root, run), do: {:ok, struct!(pilot, handoffs)}
   end
 
   defp restore_handoffs(pilot, _run), do: {:ok, pilot}
@@ -1458,6 +1591,17 @@ defmodule SymphonyElixir.InternalPilot do
   end
 
   defp queue_since(_mode, _value), do: :error
+
+  defp inline_demos?("queue", %{"inline_demos" => true, "in_progress_state_id" => id}), do: uuid?(id)
+  defp inline_demos?(_mode, settings), do: Map.get(settings, "inline_demos", false) == false
+
+  defp optional_effects?(mode, settings) do
+    inline_demos?(mode, settings) and publication_runner?(mode, Map.get(settings, "publication_runner"))
+  end
+
+  defp publication_runner?(_mode, nil), do: true
+  defp publication_runner?(mode, runner) when mode in ["recoverable_fixture", "engineering_api", "engineering_ui"], do: absolute?(runner)
+  defp publication_runner?(_mode, _runner), do: false
 
   defp scoped_settings?("queue", settings), do: map_size(settings) == 4 and not Map.has_key?(settings, "issue_id")
   defp scoped_settings?(_mode, %{"issue_id" => issue} = settings), do: map_size(settings) == 5 and uuid?(issue)

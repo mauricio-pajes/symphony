@@ -38,6 +38,9 @@ def main():
         except subprocess.CalledProcessError as error:
             (folder / "diagnostics.log").write_bytes(error.stderr or b"Browser execution failed.")
             raise
+        except subprocess.TimeoutExpired as error:
+            (folder / "diagnostics.log").write_bytes(error.stderr or b"The browser recording timed out.")
+            raise
         finally:
             server.terminate()
 

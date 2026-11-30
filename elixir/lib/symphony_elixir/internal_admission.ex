@@ -162,6 +162,29 @@ defmodule SymphonyElixir.InternalAdmission do
     end
   end
 
+  @doc "Attaches a projection intent to a legacy review milestone before its first tracker mutation."
+  @spec stage_review(t(), scope(), binding(), String.t()) :: :ok | {:error, term()}
+  def stage_review(journal, scope, {run_id, generation}, intent) do
+    if is_binary(intent) and checkpoint?(intent) do
+      update(journal, scope, fn
+        %{run_id: ^run_id, generation: ^generation, status: :review_pending, lease: nil} = record ->
+          store_review_intent(record, intent)
+
+        _mismatch ->
+          {:error, :stale_checkpoint}
+      end)
+    else
+      {:error, :invalid_checkpoint}
+    end
+  end
+
+  defp store_review_intent(record, intent) do
+    case Map.get(record, :checkpoint) do
+      existing when existing in [nil, intent] -> {:ok, Map.put(record, :checkpoint, intent)}
+      _other -> {:error, :stale_checkpoint}
+    end
+  end
+
   @doc "Records a host observation of Human Review for the matching projected milestone."
   @spec confirm_review(t(), scope(), binding()) :: :ok | {:error, term()}
   def confirm_review(journal, scope, {run_id, generation}) do

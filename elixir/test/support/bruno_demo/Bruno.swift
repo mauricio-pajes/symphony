@@ -52,6 +52,20 @@ func newRequestShortcut(_ app: NSRunningApplication) {
     }
 }
 
+func typeRequestURL(_ url: String, in app: NSRunningApplication) {
+    for down in [true, false] {
+        let selectAll = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down)
+        selectAll?.flags = .maskCommand
+        selectAll?.postToPid(app.processIdentifier)
+    }
+    let characters = Array(url.utf16)
+    for down in [true, false] {
+        let event = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down)
+        event?.keyboardSetUnicodeString(stringLength: characters.count, unicodeString: characters)
+        event?.postToPid(app.processIdentifier)
+    }
+}
+
 func retry<T>(_ operation: () -> T?) -> T? {
     for _ in 0..<30 {
         if let result = operation() { return result }
@@ -124,14 +138,21 @@ struct Bruno {
         try hideSidebar()
         guard let editor = retry({ urlEditor() }) else { throw DemoError.missingControl("request URL") }
         AXUIElementSetAttributeValue(editor, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-        guard AXUIElementSetAttributeValue(editor, kAXValueAttribute as CFString, url as CFString) == .success else {
-            throw DemoError.missingControl("editable request URL")
+        AXUIElementSetAttributeValue(editor, kAXValueAttribute as CFString, url as CFString)
+        if matchingEditor(url) == nil {
+            // A contenteditable can acknowledge AXValue without reflecting it in React state.
+            try pointer(center(editor), click: true)
+            typeRequestURL(url, in: running)
         }
-        guard let expected = retry({ urlEditor().flatMap { text($0, "AXValue") == url ? $0 : nil } }),
+        guard let expected = retry({ matchingEditor(url) }),
               let send = button("Send") else {
             throw DemoError.requestNotReady("the URL editor rejected the value")
         }
         return (expected, send)
+    }
+
+    func matchingEditor(_ url: String) -> AXUIElement? {
+        urlEditor().flatMap { text($0, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines) == url ? $0 : nil }
     }
 
     func urlEditor() -> AXUIElement? {
@@ -154,8 +175,7 @@ struct Bruno {
     }
 
     func send(_ editor: AXUIElement, _ send: AXUIElement, url: String, status: String, emphasis: String) throws {
-        let value = text(editor, "AXValue")
-        guard value.isEmpty || value.contains(url) else {
+        guard matchingEditor(url) != nil else {
             throw DemoError.requestNotReady("the URL changed during recording")
         }
         guard button("Hide sidebar") == nil else {

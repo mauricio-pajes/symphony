@@ -45,7 +45,8 @@ async function click(page, target) {
 
 async function record(origin, scenario, viewport, holdSeconds, destination) {
   const size = viewport === "mobile" ? { width: 430, height: 740 } : { width: 1280, height: 760 };
-  const browser = await chromium.launch({ channel: "chrome", headless: true });
+  console.error("Starting the isolated Chrome recorder.");
+  const browser = await chromium.launch({ channel: "chrome", headless: true, timeout: 20_000 });
   try {
     const context = await browser.newContext({
       viewport: size,
@@ -56,9 +57,12 @@ async function record(origin, scenario, viewport, holdSeconds, destination) {
       await context.route("**/*", (route) =>
         new URL(route.request().url()).origin === origin ? route.continue() : route.abort()
       );
+      console.error("Opening the recording page.");
       const page = await context.newPage();
+      page.setDefaultTimeout(12_000);
       const video = page.video();
-      await page.goto(origin);
+      console.error("Opening the local Stockroom catalog.");
+      await page.goto(origin, { waitUntil: "domcontentloaded" });
       const available = page.getByRole("rowheader", { name: "Field notebook" });
       const reserved = page.getByRole("rowheader", { name: "Graphite pencil" });
       const items = page.getByRole("rowheader");
@@ -106,6 +110,7 @@ async function record(origin, scenario, viewport, holdSeconds, destination) {
       assert.equal(await count.innerText(), "2 of 2 items");
       await verifyLayout(page);
       await hold(1100);
+      console.error("Finalizing the captured video.");
       await context.close();
       await video.saveAs(path.join(destination, "stockroom.webm"));
     } finally {

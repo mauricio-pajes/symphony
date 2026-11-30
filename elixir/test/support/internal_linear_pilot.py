@@ -48,7 +48,7 @@ class LinearFixture:
         self.name = "Todo"
         self.state_id = TODO
         self.mode = mode
-        self.queue = mode in ("queue", "queue-crash", "queue-retry", "queue-start-unconfirmed")
+        self.queue = mode in ("queue", "queue-crash", "queue-retry", "queue-start-unconfirmed", "queue-inline-restart")
         self.progress = self.queue and mode != "queue"
         self.api = self.queue or mode in ("api", "api-demo-failed")
         self.multi = self.api or mode in ("multi", "multi-rejected")
@@ -67,6 +67,7 @@ class LinearFixture:
         self.progress_read_failed = False
         self.progress_writes = 0
         self.progress_observed = False
+        self.staged = 0
 
     def request(self, query, variables):
         with self.lock:
@@ -126,7 +127,15 @@ class LinearFixture:
                 }}}
 
             expected = {"id": ISSUE, "stateId": REVIEW}
-            if self.repository:
+            if self.mode == "queue-inline-restart" and "mutation SymphonyPilotStageReview" in query:
+                assert self.state_id == PROGRESS and self.staged == 0
+                description = variables["description"]
+                assert "![Available stock in Bruno]" in description and "![Unknown SKU in Bruno]" in description
+                self.description = (description.replace("![", "[").replace("- [x]", "- [X]")
+                                    .replace("**Offline checks passed (4/4)**\n", "**Offline checks passed (4/4)**\n\n"))
+                self.staged += 1
+                return 503, {"errors": [{"message": "Lost acknowledgement after staging native videos"}]}
+            if self.repository and self.mode != "queue-inline-restart":
                 description = variables.get("description", "")
                 if (description.startswith(self.jira) and "### Symphony pilot evidence" in description
                         and "Offline checks passed (4/4)" in description):
@@ -134,6 +143,8 @@ class LinearFixture:
             if "mutation SymphonyPilotHumanReview" in query and variables == expected:
                 if self.progress:
                     assert self.state_id == PROGRESS and self.progress_observed
+                if self.mode == "queue-inline-restart":
+                    assert self.staged == 1
                 self.changes += 1
                 if self.mode == "lost-ack-active":
                     return 503, {"errors": [{"message": "Mock acknowledgement lost without applying mutation"}]}
@@ -157,6 +168,8 @@ class LinearFixture:
     def block_read_for_crash(self):
         if self.mode == "crash":
             return self.reads == 2
+        if self.mode == "queue-inline-restart":
+            return self.staged == 1 and not self.read_blocked.is_set()
         if self.mode not in ("queue-crash", "recoverable-restart") or self.read_blocked.is_set():
             return False
         if not self.ledger_path.exists():
@@ -218,6 +231,8 @@ def write_workflow(root, server, args):
 '''
         if server.fixture.progress:
             implementation += f'    in_progress_state_id: "{PROGRESS}"\n'
+        if server.fixture.mode == "queue-inline-restart":
+            implementation += "    inline_demos: true\n"
         scope = ""
     workflow = root / "WORKFLOW.md"
     workflow.write_text(f"""---
@@ -306,6 +321,7 @@ def run_case(args, mode):
             try:
                 verify = {"crash": verify_crash, "queue-crash": verify_crash, "queue": verify_queue,
                           "recoverable-restart": verify_checkpoint_restart,
+                          "queue-inline-restart": verify_inline_restart,
                           "queue-retry": verify_queue, "queue-start-unconfirmed": verify_unconfirmed_start}.get(mode, verify_case)
                 verify(args, mode, root, server, log)
             except Exception:
@@ -626,19 +642,48 @@ def verify_unconfirmed_start(args, mode, root, server, log):
     print("queue-start-unconfirmed: observed without a second write and parked before launching any agent")
 
 
+def verify_inline_restart(args, mode, root, server, log):
+    fixture = server.fixture
+    workflow = write_workflow(root, server, args)
+    write_provider_stubs(root, mode)
+    port = daemon_port()
+    daemon = start_daemon(args.binary, workflow, port, log)
+    try:
+        assert fixture.queue_polled.wait(12)
+        fixture.queue_add.set()
+        assert fixture.read_blocked.wait(50), daemon_logs(log)
+        assert fixture.staged == 1 and fixture.state_id == PROGRESS and fixture.changes == 0
+        daemon.kill()
+        daemon.wait(5)
+    finally:
+        fixture.release_read.set()
+        stop_daemon(daemon)
+    daemon = start_daemon(args.binary, workflow, port, log)
+    try:
+        await_blocked(daemon, port, "human review", "Human Review", timeout=30)
+        assert fixture.staged == fixture.changes == 1 and not fixture.unexpected
+    finally:
+        stop_daemon(daemon)
+    print("queue-inline-restart: confirmed the staged videos and promoted after restart without another upload.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("bin/symphony"))
     parser.add_argument("--socket", required=True)
     parser.add_argument("--image", required=True)
     parser.add_argument("--api-image", help="Optional pinned Python image for the API demo cases")
+    parser.add_argument("--case", help="Run one named scenario")
     args = parser.parse_args()
     args.binary = args.binary.resolve()
+    if args.case:
+        run_case(args, args.case)
+        return
     for mode in ("normal", "codex", "codex-invalid", "multi", "multi-rejected", "lost-ack-applied", "lost-ack-active",
                  "edited", "crash", "recoverable-restart"):
         run_case(args, mode)
     if args.api_image:
-        for mode in ("api", "api-demo-failed", "queue", "queue-crash", "queue-retry", "queue-start-unconfirmed"):
+        for mode in ("api", "api-demo-failed", "queue", "queue-crash", "queue-retry", "queue-start-unconfirmed", "queue-inline-restart"):
             run_case(args, mode)
 
 

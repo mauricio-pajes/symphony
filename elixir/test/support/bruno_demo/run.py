@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 
 API = "http://127.0.0.1:8767"
 HERE = Path(__file__).resolve().parent

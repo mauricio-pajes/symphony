@@ -329,6 +329,17 @@ defmodule SymphonyElixir.AgentRoutingTest do
              )
 
     assert Jason.decode!(demo_json) == %{"diff_sha256" => "revision"}
+
+    assert {:ok, publication_json} =
+             HeadlessAgent.isolated(
+               :publication_runner,
+               command.(%{type: "publication", result: %{state: "open"}}),
+               workspace,
+               "Observe",
+               1_000
+             )
+
+    assert Jason.decode!(publication_json) == %{"state" => "open"}
     refute File.read!(Path.join(workspace, "captured")) in ["Plan", "Review"]
 
     assert {:error, :invalid_headless_workspace} =

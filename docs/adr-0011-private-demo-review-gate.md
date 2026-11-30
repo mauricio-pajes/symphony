@@ -55,4 +55,27 @@ The publisher rechecks scope, artifact and video before transitioning.
 Operators should keep the publication hook as the writer for that
 transition while the daemon processes a ticket.
 
+## Continuous queue and owner approval
+
+The Stockroom queue can opt in to the same native video rendering. It
+persists the exact candidate revision, source text, staged description and
+target state in the review-pending admission record. On restart it verifies
+the workspace and resumes from Linear readback. It can recognize the
+editor's normalized video links without accepting new or edited evidence.
+The state change follows successful readback of the staged description.
+
+The separate owner-approved Code Complete phase uses a trusted publisher
+adapter. It checks the full approved head vector before remote effects and
+reads back draft state, required reviewer requests and a uniquely marked
+Jira QA list. A durable, exclusive Jira write claim prevents a blind retry
+after a lost acknowledgement. GitHub's ready-for-review and review-request
+operations do not provide a head precondition. Rechecking the head at the
+adapter and after each effect detects races, but cannot retract a
+notification sent during a concurrent push. Publication stops when this
+happens and requires a fresh approval for the changed revision.
+
 [Linear's file upload and Markdown media documentation](https://linear.app/developers/how-to-upload-a-file-to-linear)
+
+[GitHub review request API](https://docs.github.com/en/rest/pulls/review-requests)
+
+[Jira Cloud issue comment API](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issue-comments/)
