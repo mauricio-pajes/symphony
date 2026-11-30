@@ -35,6 +35,7 @@ defmodule SymphonyElixir.InternalWorkflow do
     :publication,
     :qa_ref,
     :qa_feedback,
+    :review_feedback,
     phase: :planning,
     status: :ready,
     independent_review: false,
@@ -62,6 +63,7 @@ defmodule SymphonyElixir.InternalWorkflow do
           | :human_review
           | :publication_pending
           | :review_monitoring
+          | :review_changes_requested
           | :ready_for_test
   @type heads :: %{required(String.t()) => %{base: String.t(), head: String.t()}}
   @type artifact :: %{optional(:heads) => heads(), ref: String.t(), revision: String.t()}
@@ -122,6 +124,7 @@ defmodule SymphonyElixir.InternalWorkflow do
           publication: map() | nil,
           qa_ref: String.t() | nil,
           qa_feedback: map() | nil,
+          review_feedback: map() | nil,
           phase: phase(),
           status: :ready | :running | {:parked, hold_reason()},
           independent_review: boolean(),
@@ -332,12 +335,69 @@ defmodule SymphonyElixir.InternalWorkflow do
 
   def observe_publication(%__MODULE__{}, _observed), do: {:error, :invalid_publication_observation}
 
+  @doc "Stages exact-head review findings before any tracker effect."
+  @spec stage_review_feedback(t(), map()) :: {:ok, t()} | {:error, :invalid_review_feedback}
+  def stage_review_feedback(%{phase: :review_monitoring, qa_feedback: nil, publication: %{binding: binding}} = run, feedback) do
+    history = if run.review_feedback, do: run.review_feedback.history, else: []
+
+    with %{id: id, binding: ^binding, findings_ref: ref, events: events, labels: labels} <- feedback,
+         true <- reference?(id) and reference?(ref),
+         true <- is_list(events) and length(events) in 1..32 and Enum.all?(events, &reference?/1),
+         true <- events == Enum.uniq(events) and Enum.all?(events, &(&1 not in history)),
+         true <- is_list(labels) and labels != [] and Enum.all?(labels, &(&1 in ["ai", "human"])),
+         true <- length(history ++ events) <= 64 do
+      stored = %{pending: feedback, history: history, reworking: false}
+      {:ok, hold(%{run | review_feedback: stored}, :review_changes_requested)}
+    else
+      _unconfirmed -> {:error, :invalid_review_feedback}
+    end
+  end
+
+  def stage_review_feedback(%__MODULE__{}, _feedback), do: {:error, :invalid_review_feedback}
+
+  @doc "Resumes the same run only after the host confirms the feedback projection."
+  @spec resume_review_feedback(t(), String.t()) :: {:ok, t()} | {:error, :invalid_review_feedback}
+  def resume_review_feedback(
+        %{phase: :review_monitoring, status: {:parked, :review_changes_requested}, review_feedback: feedback} = run,
+        id
+      ) do
+    case feedback do
+      %{pending: %{id: ^id} = pending, history: history} ->
+        feedback = %{pending: nil, history: history ++ pending.events, reworking: true}
+        correction = %{artifact: run.artifact, findings_ref: pending.findings_ref}
+
+        {:ok,
+         %{
+           run
+           | phase: :implementation,
+             status: :ready,
+             correction: correction,
+             review_feedback: feedback,
+             publication: nil,
+             qa_ref: nil,
+             demo_ref: nil,
+             artifact: nil,
+             review_ref: nil,
+             engineering_report: nil,
+             evidence: %{},
+             corrections: 0,
+             retries: 0
+         }}
+
+      _unconfirmed ->
+        {:error, :invalid_review_feedback}
+    end
+  end
+
+  def resume_review_feedback(%__MODULE__{}, _id), do: {:error, :invalid_review_feedback}
+
   @doc "Records readiness only after the host verifies all four review and environment conditions."
   @spec observe_readiness(t(), map()) :: {:ok, t()} | {:error, :invalid_readiness_observation}
   def observe_readiness(
         %__MODULE__{phase: :review_monitoring, publication: %{id: id, binding: binding}, qa_feedback: nil} = run,
         %{id: id, binding: binding, approvals: true, checks: true, threads: true, environment: true}
-      ),
+      )
+      when run.status == {:parked, :review_monitoring},
       do: {:ok, hold(%{run | phase: :ready_for_test}, :ready_for_test)}
 
   def observe_readiness(%__MODULE__{}, _observed), do: {:error, :invalid_readiness_observation}
@@ -474,6 +534,7 @@ defmodule SymphonyElixir.InternalWorkflow do
          publication: nil,
          qa_ref: nil,
          qa_feedback: nil,
+         review_feedback: nil,
          artifact: nil,
          correction: nil,
          review_ref: nil,

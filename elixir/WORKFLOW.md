@@ -43,6 +43,7 @@ agent:
   # In queue mode, set in_progress_state_id to the team's In Progress UUID to claim issues in Linear.
   # Set inline_demos: true in that queue to verify native Linear video before Human Review.
   # An absolute publication_runner path enables post-approval effects on the recoverable operator pilot.
+  # An absolute review_runner path enables review monitoring on the engineering API/UI operator pilot.
   # See README.md#synthetic-linear-to-human-review-pilot.
 codex:
   command: codex --config shell_environment_policy.inherit=all --config 'model="gpt-5.5"' --config model_reasoning_effort=xhigh app-server

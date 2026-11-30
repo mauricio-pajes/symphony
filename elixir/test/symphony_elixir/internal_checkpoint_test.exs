@@ -18,6 +18,38 @@ defmodule SymphonyElixir.InternalCheckpointTest do
   @outcome %{version: 1, status: :succeeded}
 
   @tag :tmp_dir
+  test "recovers pending review findings and atomically reopens one implementation", %{tmp_dir: tmp_dir} do
+    {state, workspace, journal} = journal(tmp_dir)
+    {:ok, run} = InternalWorkflow.new(@identity)
+    {:ok, encoded} = InternalCheckpoint.encode(run)
+    assert :ok = InternalAdmission.admit(journal, @scope, "run", "workspace", encoded)
+    run = Enum.reduce(review_steps(), run, &commit(journal, &2, &1))
+    assert :ok = InternalAdmission.confirm_review(journal, @scope, {"run", 7})
+    binding = InternalWorkflow.review_binding(run)
+    observed = observation(@artifact)
+    approval = %{actor: "owner", ref: "approval", binding: binding}
+    {:ok, approved} = InternalCheckpoint.transition(journal, @scope, observed, {:approve, approval, binding})
+    publication = %{id: approved.publication.id, binding: binding, review_refs: %{"example/store" => "pr"}, qa_ref: "qa"}
+    {:ok, _monitoring} = InternalCheckpoint.transition(journal, @scope, observed, {:published, publication})
+    feedback = %{id: "feedback", binding: binding, findings_ref: "findings", events: ["event"], labels: ["human"]}
+    {:ok, _pending} = InternalCheckpoint.transition(journal, @scope, observed, {:review_feedback, feedback})
+    {:ok, restarted} = InternalAdmission.open(state, workspace, "next-boot")
+    assert {:ok, record} = InternalAdmission.lookup(restarted, @scope)
+    assert {:ok, pending} = InternalCheckpoint.restore(record, observed)
+    assert pending.status == {:parked, :review_changes_requested}
+    assert {:error, :invalid_checkpoint} = InternalAdmission.reopen_review(restarted, @scope, {"run", 7}, "", nil)
+    assert {:error, :stale_checkpoint} = InternalAdmission.reopen_review(restarted, @scope, {"run", 8}, "", encoded)
+    event = {:resume_review_feedback, "feedback"}
+    assert {:ok, ready} = InternalCheckpoint.transition(restarted, @scope, observed, event)
+    assert ready.phase == :implementation and ready.correction.findings_ref == "findings"
+    assert {:ok, record} = InternalAdmission.lookup(restarted, @scope)
+    assert record.status == :ready and record.boot_id == "next-boot"
+    assert {:ok, ^ready} = InternalCheckpoint.restore(record, observed)
+    assert {:error, :checkpoint_unconfirmed} = InternalCheckpoint.transition(restarted, @scope, observed, event)
+    assert {:error, :stale_checkpoint} = InternalAdmission.reopen_review(restarted, @scope, {"run", 7}, "", encoded)
+  end
+
+  @tag :tmp_dir
   test "rejects malformed and misbound phase evidence before restoring it", %{tmp_dir: directory} do
     {:ok, run} = InternalWorkflow.new(@identity)
     invalid = %{summary: "Missing digest"}
@@ -234,7 +266,10 @@ defmodule SymphonyElixir.InternalCheckpointTest do
 
   defp review_ready do
     {:ok, run} = InternalWorkflow.new(@identity)
+    Enum.reduce(review_steps(), run, fn verification, current -> settle(current, verification) end)
+  end
 
+  defp review_steps do
     [
       {:understanding, "requirements", "u"},
       {:investigation, "requirements", "i"},
@@ -244,7 +279,6 @@ defmodule SymphonyElixir.InternalCheckpointTest do
       {:review, "requirements", "candidate", {:approved, "review"}},
       {:demo, "requirements", "candidate", "demo"}
     ]
-    |> Enum.reduce(run, fn verification, current -> settle(current, verification) end)
   end
 
   defp settle(run, verification) do

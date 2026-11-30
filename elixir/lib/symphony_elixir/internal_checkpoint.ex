@@ -18,7 +18,9 @@ defmodule SymphonyElixir.InternalCheckpoint do
           policy_revision: String.t(),
           artifact: InternalWorkflow.artifact() | nil
         }
-  @type event :: {:approve, map(), map()} | {:published, map()} | {:ready_for_test, map()} | {:qa, map()}
+  @type review_event :: {:review_feedback, map()} | {:resume_review_feedback, String.t()}
+  @type publication_event :: {:approve, map(), map()} | {:published, map()} | {:ready_for_test, map()}
+  @type event :: publication_event() | {:qa, map()} | review_event()
 
   @doc "Encodes inactive recoverable runs. Earlier workflows keep their existing journal records."
   @spec encode(InternalWorkflow.t()) :: {:ok, String.t() | nil} | {:error, :invalid_checkpoint}
@@ -54,7 +56,7 @@ defmodule SymphonyElixir.InternalCheckpoint do
          {:ok, next} <- apply_event(run, event),
          {:ok, next_checkpoint} when is_binary(next_checkpoint) <- encode(next),
          binding = {run.run_id, run.generation},
-         :ok <- InternalAdmission.replace_checkpoint(journal, scope, binding, previous, next_checkpoint) do
+         :ok <- persist_transition(journal, scope, binding, previous, next_checkpoint, next.status) do
       {:ok, next}
     else
       {:error, _reason} = error -> error
@@ -62,10 +64,18 @@ defmodule SymphonyElixir.InternalCheckpoint do
     end
   end
 
+  defp persist_transition(journal, scope, binding, previous, checkpoint, :ready),
+    do: InternalAdmission.reopen_review(journal, scope, binding, previous, checkpoint)
+
+  defp persist_transition(journal, scope, binding, previous, checkpoint, _status),
+    do: InternalAdmission.replace_checkpoint(journal, scope, binding, previous, checkpoint)
+
   defp apply_event(run, {:approve, approval, binding}), do: InternalWorkflow.approve_review(run, approval, binding)
   defp apply_event(run, {:published, observation}), do: InternalWorkflow.observe_publication(run, observation)
   defp apply_event(run, {:ready_for_test, observation}), do: InternalWorkflow.observe_readiness(run, observation)
   defp apply_event(run, {:qa, feedback}), do: InternalWorkflow.record_qa_feedback(run, feedback)
+  defp apply_event(run, {:review_feedback, feedback}), do: InternalWorkflow.stage_review_feedback(run, feedback)
+  defp apply_event(run, {:resume_review_feedback, id}), do: InternalWorkflow.resume_review_feedback(run, id)
 
   defp decode(checkpoint) do
     Code.ensure_loaded!(InternalWorkflow)
@@ -76,7 +86,7 @@ defmodule SymphonyElixir.InternalCheckpoint do
          {{@version, %InternalWorkflow{owner_id: owner, active_attempt: nil, status: status} = run}, size}
          when is_binary(owner) and status != :running and size == byte_size(bytes) <-
            :erlang.binary_to_term(bytes, [:safe, :used]) do
-      {:ok, Map.put_new(run, :qa_feedback, nil)}
+      {:ok, run |> Map.put_new(:qa_feedback, nil) |> Map.put_new(:review_feedback, nil)}
     else
       _invalid -> :error
     end

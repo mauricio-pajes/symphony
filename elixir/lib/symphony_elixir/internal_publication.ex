@@ -33,18 +33,21 @@ defmodule SymphonyElixir.InternalPublication do
 
   @spec run(InternalWorkflow.t(), Path.t(), Path.t(), Path.t()) :: {:ok, map()} | {:error, atom()}
   def run(run, workspace, runner, journal_root) do
-    request = fn operation, input ->
-      prompt = Jason.encode!(Map.put(input, :operation, operation))
-
-      with {:ok, result} <- HeadlessAgent.isolated(:publication_runner, [runner], workspace, prompt, 25_000),
-           {:ok, evidence} when is_map(evidence) <- Jason.decode(result) do
-        {:ok, evidence}
-      else
-        _unconfirmed -> {:error, :publication_adapter_unavailable}
-      end
-    end
+    request = &invoke(workspace, runner, &1, &2)
 
     publish(run, request, &claim_qa(journal_root, &1))
+  end
+
+  @spec invoke(Path.t(), Path.t(), atom(), map()) :: {:ok, map()} | {:error, :publication_adapter_unavailable}
+  def invoke(workspace, runner, operation, input) do
+    prompt = Jason.encode!(Map.put(input, :operation, operation))
+
+    with {:ok, result} <- HeadlessAgent.isolated(:publication_runner, [runner], workspace, prompt, 25_000),
+         {:ok, evidence} when is_map(evidence) <- Jason.decode(result) do
+      {:ok, evidence}
+    else
+      _unconfirmed -> {:error, :publication_adapter_unavailable}
+    end
   end
 
   defp observe_all(targets, request, context) do

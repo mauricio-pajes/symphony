@@ -27,6 +27,28 @@ class EngineeringFixture(operator.OperatorFixture):
         self.ledger_path = root / "state" / "admission.json"
         self.restart_after = 3 if scenario == "api" else 6
         self.progress = True
+        self.projected_feedback = threading.Event()
+        self.release_projection = threading.Event()
+        self.feedback_writes = 0
+        self.feedback_labels = []
+
+    def request(self, query, variables):
+        if query == "mutation ReviewProjectionFixture":
+            assert self.exists and self.state_id in (pilot.REVIEW, pilot.PROGRESS)
+            if self.state_id == pilot.REVIEW:
+                self.name, self.state_id = "In Progress", pilot.PROGRESS
+                self.feedback_labels = variables["labels"]
+                assert self.feedback_labels == ["ai", "human"]
+                self.feedback_writes += 1
+                self.projected_feedback.set()
+                self.release_projection.wait(12)
+            return self.data({"confirmed": True})
+        if query == "query ReviewProjectionFixture":
+            return self.data({
+                "confirmed": self.state_id == pilot.PROGRESS and self.feedback_writes == 1,
+                "labels": self.feedback_labels,
+            })
+        return super().request(query, variables)
 
     def block_read_for_crash(self):
         if self.read_blocked.is_set() or not self.ledger_path.exists():
@@ -100,6 +122,58 @@ def write_demo(path, scenario):
     path.chmod(0o700)
 
 
+def monitor_runner(root, server):
+    runner = root / "review-runner"
+    runner.write_text(f"""#!{sys.executable}
+import json, sys, urllib.request
+request = json.load(sys.stdin)
+operation = request["operation"]
+with open({str(root / "review-calls")!r}, "a") as trace:
+    trace.write(operation + "\\n")
+state_file = {str(root / "publication.json")!r}
+from pathlib import Path
+path = Path(state_file)
+steps = json.loads(path.read_text()) if path.exists() else []
+target = request["targets"][0]
+if operation == "observe_pull":
+    result = dict(target, state="open", draft="mark_ready" not in steps, ref="synthetic-pr",
+                  required=["reviewer"], satisfied=["reviewer"] if "request_reviews" in steps else [])
+elif operation == "observe_qa":
+    result = dict(status="verified", intent=request["id"], ref="qa") if "write_qa" in steps else dict(status="missing")
+elif operation in ("mark_ready", "request_reviews", "write_qa"):
+    assert operation not in steps
+    path.write_text(json.dumps(steps + [operation]))
+    result = {{}}
+elif operation == "observe_reviews":
+    outage = Path({str(root / "permission-restored")!r})
+    if not outage.exists():
+        outage.touch()
+        sys.exit(1)
+    events = []
+    for kind in ("human", "ai"):
+        events.append(dict(id="review-" + kind, kind=kind, repository=target["repository"], head=target["head"],
+                           author="reviewer" if kind == "human" else "review-bot",
+                           ref="https://github.com/example/store/pull/1#"+kind,
+                           updated_at="2026-11-30T17:00:00Z", body="Normalize the formatting"))
+    result = dict(complete=True, targets=request["targets"], events=events)
+else:
+    assert operation in ("project_review_changes", "observe_review_projection")
+    query = "mutation ReviewProjectionFixture" if operation == "project_review_changes" else "query ReviewProjectionFixture"
+    payload = json.dumps(dict(query=query, variables=dict(labels=request["feedback"]["labels"]))).encode()
+    headers = {{"Content-Type":"application/json","Authorization":"fixture-token"}}
+    with urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:{server.server_port}/graphql",
+                                                      data=payload,headers=headers), timeout=15) as response:
+        projection = json.load(response)["data"]
+        confirmation = projection["confirmed"]
+        if operation == "observe_review_projection" and confirmation:
+            assert projection["labels"] == request["feedback"]["labels"]
+    result = dict(id=request["feedback"]["id"], state="in_progress", labels=["ai","human"]) if confirmation else dict(state="pending")
+print(json.dumps(dict(type="publication", result=result)))
+""")
+    runner.chmod(0o700)
+    return runner
+
+
 def run(args, scenario, root, server, case):
     fixture = server.fixture
     token = root / "token"
@@ -119,6 +193,9 @@ def run(args, scenario, root, server, case):
             erlang_bin = Path(shutil.which("escript")).resolve().parent
             restricted_path = f"{erlang_bin}:/usr/bin:/bin:/usr/sbin:/sbin"
     extras = f"    in_progress_state_id: {pilot.PROGRESS}\n"
+    if args.monitor:
+        runner = monitor_runner(root, server)
+        extras += f"    publication_runner: {json.dumps(str(runner))}\n    review_runner: {json.dumps(str(runner))}\n"
     if scenario != "scope":
         runner = binary_dir / "record-demo"
         write_demo(runner, scenario)
@@ -212,10 +289,32 @@ def run(args, scenario, root, server, case):
         command("approve", operator.ISSUE, reviewed["package"], error="review_package_unconfirmed")
         fixture.description = original
         assert command("approve", operator.ISSUE, reviewed["package"])["phase"] == "code_complete"
+        if args.monitor:
+            assert fixture.projected_feedback.wait(45), (root / "review-calls").read_text()
+            assert fixture.feedback_writes == 1 and fixture.state_id == pilot.PROGRESS
+            daemon.kill()
+            daemon.wait(5)
     finally:
+        fixture.release_projection.set()
         pilot.stop_daemon(daemon)
 
-    print(f"{scenario}: registered Jira -> In Progress -> Human Review -> Code Complete; exact diff, native checks, and evidence verified")
+    if args.monitor:
+        daemon = pilot.start_daemon(args.binary, workflow, port, log)
+        try:
+            operator.wait_for_http(port)
+            pilot.await_blocked(daemon, port, "human review", "Human Review", timeout=90)
+            latest = command("status", operator.ISSUE)
+            assert latest["phase"] == "human_review" and latest["package"] != reviewed["package"]
+            assert latest["candidate"] != reviewed["candidate"]
+            assert fixture.feedback_writes == 1 and fixture.changes == 2
+            command("approve", operator.ISSUE, reviewed["package"], error="stale_operator_package")
+            assert calls.read_text().splitlines() == ["agy","codex","claude","agy","codex","claude","agy"]
+        finally:
+            pilot.stop_daemon(daemon)
+        print("monitor: human and AI findings, lost projection acknowledgement, restart and fresh Human Review verified")
+
+    else:
+        print(f"{scenario}: registered Jira -> In Progress -> Human Review -> Code Complete; exact diff, native checks, and evidence verified")
 
 
 def main():
@@ -225,8 +324,12 @@ def main():
     parser.add_argument("--image", required=True, help="local Python container image ID")
     parser.add_argument("--real-providers", action="store_true", help="run actual providers with synthetic prompts")
     parser.add_argument("--scenario", choices=["api", "ui", "denied", "unavailable", "scope"])
+    parser.add_argument("--monitor", action="store_true", help="test a review correction across a restart")
     args = parser.parse_args()
     args.binary = args.binary.resolve()
+    if args.monitor:
+        assert not args.real_providers
+        args.scenario = "api"
     if args.real_providers:
         assert args.scenario not in ("denied", "unavailable", "scope")
         assert all(shutil.which(tool) for tool in ("agy", "codex", "claude"))

@@ -162,6 +162,23 @@ defmodule SymphonyElixir.InternalAdmission do
     end
   end
 
+  @doc "Reopens a verified review correction and commits its checkpoint in one replacement."
+  @spec reopen_review(t(), scope(), binding(), String.t(), String.t()) :: :ok | {:error, term()}
+  def reopen_review(journal, scope, {run_id, generation}, previous, next) do
+    if is_binary(next) and checkpoint?(next) do
+      update(journal, scope, fn
+        %{status: :human_review, lease: nil, checkpoint: ^previous} = record
+        when record.run_id == run_id and record.generation == generation ->
+          {:ok, %{record | status: :ready, boot_id: journal.boot_id, checkpoint: next}}
+
+        _mismatch ->
+          {:error, :stale_checkpoint}
+      end)
+    else
+      {:error, :invalid_checkpoint}
+    end
+  end
+
   @doc "Attaches a projection intent to a legacy review milestone before its first tracker mutation."
   @spec stage_review(t(), scope(), binding(), String.t()) :: :ok | {:error, term()}
   def stage_review(journal, scope, {run_id, generation}, intent) do

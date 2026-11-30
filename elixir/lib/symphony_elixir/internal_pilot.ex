@@ -20,6 +20,7 @@ defmodule SymphonyElixir.InternalPilot do
   alias SymphonyElixir.InternalPilotProviders, as: Providers
   alias SymphonyElixir.InternalPilotRepository, as: Repository
   alias SymphonyElixir.InternalPublication
+  alias SymphonyElixir.InternalReviewMonitor
   alias SymphonyElixir.InternalReviewVideo
   alias SymphonyElixir.Jira.Client, as: Jira
   alias SymphonyElixir.Linear.InternalPilot, as: Linear
@@ -34,7 +35,7 @@ defmodule SymphonyElixir.InternalPilot do
   @demo_modes [:api_demo, :ui_filter, :ui_sort]
   @independent_modes [:multi_agent | @demo_modes]
   @engineering_modes ["engineering_api", "engineering_ui", "engineering_scope"]
-  @pilot_options ~w(implementation demo_runner frontend_runner queue_since in_progress_state_id inline_demos publication_runner)
+  @pilot_options ~w(implementation demo_runner frontend_runner queue_since in_progress_state_id inline_demos publication_runner review_runner)
   @provider_retry_delays [5_000, 15_000]
   @retryable_provider_errors [
     :gemini_pilot_invalid_plan,
@@ -214,7 +215,14 @@ defmodule SymphonyElixir.InternalPilot do
         operator_profile: config.agent.operator,
         demo_runner: settings["demo_runner"],
         frontend_runner: settings["frontend_runner"],
-        effects: %{inline_demos: settings["inline_demos"] == true, publisher: settings["publication_runner"], attempted: nil},
+        effects: %{
+          inline_demos: settings["inline_demos"] == true,
+          publisher: settings["publication_runner"],
+          attempted: nil,
+          monitor: settings["review_runner"],
+          poll_delay: 5_000,
+          poll_after: System.monotonic_time(:millisecond)
+        },
         queue_since: since
       }
 
@@ -227,10 +235,17 @@ defmodule SymphonyElixir.InternalPilot do
 
   def poll(%__MODULE__{} = pilot, config, supervisor) do
     cond do
-      pilot.reason == :pilot_configuration_changed -> pilot
-      pinned(config) != pilot.config -> stop(pilot, :pilot_configuration_changed)
-      pilot.reason in [:human_review, :review_monitoring] -> maybe_publish(pilot, supervisor)
-      true -> observe(pilot, supervisor, Linear.read(pilot.scope))
+      pilot.reason == :pilot_configuration_changed ->
+        pilot
+
+      pinned(config) != pilot.config ->
+        stop(pilot, :pilot_configuration_changed)
+
+      pilot.reason in [:human_review, :review_monitoring, :review_projection_unconfirmed, :review_observation_unconfirmed] ->
+        pilot |> maybe_publish(supervisor) |> maybe_monitor(supervisor)
+
+      true ->
+        observe(pilot, supervisor, Linear.read(pilot.scope))
     end
   end
 
@@ -270,6 +285,11 @@ defmodule SymphonyElixir.InternalPilot do
   def worker_result(%__MODULE__{task: %Task{ref: ref}} = pilot, ref, {:publication, result}, config) do
     Process.demonitor(ref, [:flush])
     finish_publication(%{pilot | task: nil}, result, config)
+  end
+
+  def worker_result(%__MODULE__{task: %Task{ref: ref}} = pilot, ref, {:review_monitor, result}, config) do
+    Process.demonitor(ref, [:flush])
+    finish_monitor(%{pilot | task: nil}, result, config)
   end
 
   def worker_result(%__MODULE__{task: %Task{ref: ref}} = pilot, ref, result, config) do
@@ -395,7 +415,7 @@ defmodule SymphonyElixir.InternalPilot do
         reason = if pilot.engineering, do: :pilot_engineering_review_pending, else: :pilot_review_transition_unconfirmed
         %{pilot | reason: reason}
 
-      {:ok, %{status: :human_review}} when is_binary(pilot.effects.publisher) ->
+      {:ok, %{status: :human_review}} when is_binary(pilot.effects.publisher) or is_binary(pilot.effects.monitor) ->
         %{pilot | reason: :human_review}
 
       {:ok, _previous} ->
@@ -631,6 +651,7 @@ defmodule SymphonyElixir.InternalPilot do
   defp running_phase(%{prepared: nil, run: %{phase: :implementation}}), do: {:codex, "Codex is preparing the implementation"}
   defp running_phase(%{prepared: nil, run: %{phase: :review}}), do: {:claude, "Claude Code is reviewing the diff"}
   defp running_phase(%{prepared: nil, run: %{phase: :code_complete}}), do: {nil, "Publishing approved review and QA evidence"}
+  defp running_phase(%{prepared: nil, run: %{phase: :review_monitoring}}), do: {nil, "Checking pull request reviews"}
   defp running_phase(%{prepared: nil, mode: :scope_fixture}), do: {:codex, "Codex is assessing the unclear scope"}
 
   defp running_phase(%{prepared: nil, run: %{phase: phase}, mode: :api_demo}) when phase in [:demo, :human_review],
@@ -724,9 +745,14 @@ defmodule SymphonyElixir.InternalPilot do
   defp dispatch_observed(pilot, supervisor), do: launch_phase(pilot, supervisor)
 
   defp eligible?(pilot, item) do
-    jira_description?(item.issue.description, jira_url(pilot.mode)) and
+    jira_description?(candidate_source_line(pilot, item), jira_url(pilot.mode)) and
       if(pilot.source, do: source(item) == pilot.source, else: start_state?(item.issue.state))
   end
+
+  defp candidate_source_line(%{run: %{review_feedback: %{reworking: true}}}, item),
+    do: hd(String.split(item.issue.description || "", "\n", parts: 2))
+
+  defp candidate_source_line(_pilot, item), do: item.issue.description
 
   defp source(item), do: {item.team_id, item.state_id, item.issue.title, item.issue.description}
 
@@ -1103,6 +1129,114 @@ defmodule SymphonyElixir.InternalPilot do
 
   defp finish_publication(pilot, {:error, reason}, _config), do: %{pilot | reason: reason}
 
+  defp maybe_monitor(%{effects: %{monitor: runner, poll_after: due}, task: nil} = pilot, supervisor)
+       when is_binary(runner) do
+    if System.monotonic_time(:millisecond) >= due do
+      start_monitor(pilot, supervisor, runner)
+    else
+      pilot
+    end
+  end
+
+  defp maybe_monitor(pilot, _supervisor), do: pilot
+
+  defp start_monitor(pilot, supervisor, runner) do
+    due = System.monotonic_time(:millisecond) + pilot.effects.poll_delay
+    pilot = %{pilot | effects: %{pilot.effects | poll_after: due}}
+
+    with {:ok, run, _observed, item} <- observe_monitor_checkpoint(pilot),
+         true <- run.phase == :review_monitoring do
+      task =
+        Task.Supervisor.async_nolink(supervisor, fn ->
+          {:review_monitor, monitor_step(run, pilot.workspace, runner)}
+        end)
+
+      %{pilot | run: run, item: item, task: task, prepared: nil, started_at: DateTime.utc_now()}
+    else
+      false -> pilot
+      _unconfirmed -> defer_monitor(%{pilot | reason: :review_observation_unconfirmed}, true)
+    end
+  end
+
+  defp monitor_step(%{review_feedback: %{pending: pending}} = run, workspace, runner) when not is_nil(pending),
+    do: {:projection, InternalReviewMonitor.project(run, workspace, runner)}
+
+  defp monitor_step(run, workspace, runner), do: {:snapshot, InternalReviewMonitor.observe(run, workspace, runner)}
+
+  defp finish_monitor(pilot, result, config) do
+    next =
+      with true <- pinned(config) == pilot.config,
+           {:ok, run, observed, item} <- observe_monitor_checkpoint(pilot) do
+        settle_monitor(%{pilot | run: run, item: item}, result, observed)
+      else
+        _unconfirmed -> %{pilot | reason: :review_observation_unconfirmed}
+      end
+
+    failed? = next.reason in [:review_observation_unconfirmed, :review_projection_unconfirmed]
+    if failed?, do: log(next, "review observation held reason=#{next.reason}")
+    defer_monitor(next, failed?)
+  end
+
+  defp defer_monitor(pilot, failed?) do
+    delay = if failed?, do: min(pilot.effects.poll_delay * 3, 60_000), else: 5_000
+    effects = %{pilot.effects | poll_delay: delay, poll_after: System.monotonic_time(:millisecond) + delay}
+    %{pilot | effects: effects}
+  end
+
+  defp settle_monitor(pilot, {:snapshot, {:ok, nil}}, _observed), do: %{pilot | reason: :review_monitoring}
+
+  defp settle_monitor(pilot, {:snapshot, {:ok, feedback}}, observed) do
+    evidence = %{summary: feedback.summary, revision: pilot.run.artifact.revision, verdict: "changes_requested"}
+
+    with {:ok, ref} <- save_evidence(pilot, :review, evidence),
+         feedback = feedback |> Map.put(:findings_ref, ref) |> Map.put(:description_sha256, digest(pilot.item.issue.description)),
+         event = {:review_feedback, feedback},
+         {:ok, next} <- InternalCheckpoint.transition(pilot.journal, journal_scope(pilot), observed, event) do
+      log(pilot, "recorded requested review changes")
+      %{pilot | run: next, reason: :review_monitoring}
+    else
+      _unconfirmed -> %{pilot | reason: :review_observation_unconfirmed}
+    end
+  end
+
+  defp settle_monitor(pilot, {:projection, {:changed, feedback}}, observed),
+    do: settle_monitor(pilot, {:snapshot, {:ok, feedback}}, observed)
+
+  defp settle_monitor(%{run: %{review_feedback: %{pending: pending}}} = pilot, {:projection, :ok}, observed) do
+    with true <- pilot.item.state_id == pilot.scope.progress_id,
+         {:ok, next} <-
+           InternalCheckpoint.transition(
+             pilot.journal,
+             journal_scope(pilot),
+             observed,
+             {:resume_review_feedback, pending.id}
+           ),
+         {:ok, restored} <- restore_handoffs(pilot, next) do
+      log(pilot, "confirmed review labels and In Progress; resuming implementation")
+      %{restored | run: next, source: source(pilot.item), reason: nil, proposal: nil, effects: %{pilot.effects | attempted: nil}}
+    else
+      _unconfirmed -> %{pilot | reason: :review_projection_unconfirmed}
+    end
+  end
+
+  defp settle_monitor(pilot, {:projection, _unconfirmed}, _observed), do: %{pilot | reason: :review_projection_unconfirmed}
+  defp settle_monitor(pilot, _unconfirmed, _observed), do: %{pilot | reason: :review_observation_unconfirmed}
+
+  defp observe_monitor_checkpoint(pilot) do
+    with {:ok, item} <- Linear.read(pilot.scope),
+         true <- item.state_id in [pilot.scope.review_id, pilot.scope.progress_id],
+         {:ok, %{status: :human_review} = record} <- InternalAdmission.lookup(pilot.journal, journal_scope(pilot)),
+         {:ok, observed} <- checkpoint_observation(pilot, item),
+         {:ok, run} <- InternalCheckpoint.restore(record, observed),
+         true <- item.state_id == pilot.scope.review_id or not is_nil(run.review_feedback),
+         {:ok, restored} <- restore_handoffs(%{pilot | item: item}, run),
+         :ok <- verify_engineering_projection(restored, run) do
+      {:ok, run, observed, item}
+    else
+      _unconfirmed -> {:error, :review_package_unconfirmed}
+    end
+  end
+
   defp verify_engineering_projection(%{engineering: true} = pilot, run) do
     body = pilot.item.issue.description
 
@@ -1126,7 +1260,7 @@ defmodule SymphonyElixir.InternalPilot do
          {:ok, demo} <- demo_description(pilot, revision) do
       provider = if pilot.mode in @independent_modes, do: Providers.evidence(pilot.plan, pilot.review), else: ""
       evidence = if pilot.engineering, do: "\nEvidence SHA-256: " <> pilot.run.demo_ref <> "\n", else: ""
-      original = if pilot.engineering, do: String.trim(description), else: description
+      original = if pilot.engineering, do: hd(String.split(String.trim(description), "\n", parts: 2)), else: description
       demo = if pilot.effects.inline_demos, do: InternalReviewVideo.embed(demo), else: demo
       {:ok, Repository.review_description(original, artifact, provider <> demo <> evidence, pilot.mode)}
     else
@@ -1355,7 +1489,8 @@ defmodule SymphonyElixir.InternalPilot do
     end
   end
 
-  defp registered_line(%{review_id: review}, %{state_id: review}, description) do
+  defp registered_line(%{review_id: review, progress_id: progress}, %{state_id: state}, description)
+       when state in [review, progress] do
     hd(String.split(description, "\n", parts: 2))
   end
 
@@ -1596,8 +1731,14 @@ defmodule SymphonyElixir.InternalPilot do
   defp inline_demos?(_mode, settings), do: Map.get(settings, "inline_demos", false) == false
 
   defp optional_effects?(mode, settings) do
-    inline_demos?(mode, settings) and publication_runner?(mode, Map.get(settings, "publication_runner"))
+    inline_demos?(mode, settings) and publication_runner?(mode, Map.get(settings, "publication_runner")) and
+      review_runner?(mode, settings)
   end
+
+  defp review_runner?(mode, %{"review_runner" => runner, "in_progress_state_id" => progress}),
+    do: mode in ["engineering_api", "engineering_ui"] and absolute?(runner) and uuid?(progress)
+
+  defp review_runner?(_mode, settings), do: not Map.has_key?(settings, "review_runner")
 
   defp publication_runner?(_mode, nil), do: true
   defp publication_runner?(mode, runner) when mode in ["recoverable_fixture", "engineering_api", "engineering_ui"], do: absolute?(runner)

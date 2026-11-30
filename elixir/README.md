@@ -620,6 +620,69 @@ BusyBox image ID to exercise the approval, remote readback and restart in
 the built daemon. A stale remote head stops publication. Merge and deployment
 stay under manual control.
 
+### Review monitoring and corrections
+
+The engineering API and UI operator pilots accept an optional absolute
+`agent.internal_pilot.review_runner` path. After verified publication,
+the daemon polls the trusted runner at five-second intervals, backing off
+to at most sixty seconds after unconfirmed observations. A response
+must contain the complete review snapshot for every published PR and the
+approved base/head vector.
+
+The runner supports `observe_reviews`, `project_review_changes` and
+`observe_review_projection` over the existing host runner protocol.
+`support/review_monitor.py` is the reference adapter. It uses the same
+private manifest as `support/code_complete.py`, adding a `review_monitor`
+object with configured `bots` and a `linear` object. The Linear settings
+declare `token_file`, `viewer_id`, `workspace_id`, `project_id`,
+`team_id`, `human_review_state_id`, `in_progress_state_id`,
+`ai_label_id` and `human_label_id`. The two label IDs must resolve to
+AI Changes Requested and Human Changes Requested in the configured team
+or workspace. These identifiers and credentials stay in private host
+configuration.
+
+The GitHub adapter reads the latest formal reviewer decisions and
+unresolved, current-head review comments from the configured reviewers
+and bots. Resolved, outdated, minimized, draft and reply comments are
+excluded. Partial results, unavailable services and changed PR heads
+prevent a correction from starting. An edited finding has a different
+content version. Empty formal summaries use their own actionable inline
+comments; missing findings hold the run. Inline comments are bound to
+their original commit. An unresolved thread from an earlier head requires
+reconciliation and does not automatically trigger another write.
+Duplicate deliveries of the same version cannot reopen the run twice.
+
+The daemon stores the findings and their source binding before asking
+the runner to apply the labels and In Progress state. Once the host
+confirms that projection and rechecks the current findings, it atomically
+reopens the existing run at Implementation. The implementation handoff includes the rejected diff
+and the findings. Validation, independent review and demo run again.
+The previous approval and publication intent are cleared, and the new
+Human Review package requires another explicit owner approval.
+
+Recovery re-observes both GitHub and Linear. Consumed versions in the
+`seen_events` context cannot block a later batch on an unchanged repository.
+A lost acknowledgement can reuse the confirmed projection. If findings change before the projection
+completes, the pending batch is refreshed. If they are withdrawn, the
+correction stays held for reconciliation. At most 64 processed event
+versions fit in the bounded checkpoint history. A batch is limited to
+32 new findings of at most 4096 bytes each. Larger or incomplete review
+data holds the run for reconciliation rather than dropping findings.
+Correction labels remain until an authorized readiness step verifies
+resolution or supersession; this observer does not resolve GitHub threads.
+
+```bash
+python3 test/support/engineering_pilot.py --monitor \
+  --socket /path/to/docker.sock --image "$PYTHON_IMAGE_ID"
+python3 test/support/review_monitor_test.py
+```
+
+The daemon fixture uses simulated provider, tracker and GitHub responses.
+It covers a review correction, a restart after an applied tracker write
+and a fresh revision-bound Human Review. Enable the monitor on a real
+project after binding its execution adapter and authorized service
+profiles.
+
 ### Minimal workflow example
 
 Minimal example:
