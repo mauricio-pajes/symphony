@@ -44,6 +44,7 @@ agent:
   # Set inline_demos: true in that queue to verify native Linear video before Human Review.
   # An absolute publication_runner path enables post-approval effects on the recoverable operator pilot.
   # An absolute review_runner path enables review monitoring on the engineering API/UI operator pilot.
+  # Add readiness_runner and ready_for_test_state_id for readiness gates and authenticated QA recovery.
   # See README.md#synthetic-linear-to-human-review-pilot.
 codex:
   command: codex --config shell_environment_policy.inherit=all --config 'model="gpt-5.5"' --config model_reasoning_effort=xhigh app-server

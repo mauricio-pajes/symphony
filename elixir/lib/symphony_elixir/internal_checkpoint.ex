@@ -20,7 +20,9 @@ defmodule SymphonyElixir.InternalCheckpoint do
         }
   @type review_event :: {:review_feedback, map()} | {:resume_review_feedback, String.t()}
   @type publication_event :: {:approve, map(), map()} | {:published, map()} | {:ready_for_test, map()}
-  @type event :: publication_event() | {:qa, map()} | review_event()
+  @type qa_event :: {:qa, map()} | {:prepare_qa, map()} | {:resume_qa, String.t()}
+  @type readiness_event :: {:stage_readiness, map()} | :withdraw_readiness | :confirm_withdrawal
+  @type event :: publication_event() | qa_event() | review_event() | readiness_event()
 
   @doc "Encodes inactive recoverable runs. Earlier workflows keep their existing journal records."
   @spec encode(InternalWorkflow.t()) :: {:ok, String.t() | nil} | {:error, :invalid_checkpoint}
@@ -74,6 +76,11 @@ defmodule SymphonyElixir.InternalCheckpoint do
   defp apply_event(run, {:published, observation}), do: InternalWorkflow.observe_publication(run, observation)
   defp apply_event(run, {:ready_for_test, observation}), do: InternalWorkflow.observe_readiness(run, observation)
   defp apply_event(run, {:qa, feedback}), do: InternalWorkflow.record_qa_feedback(run, feedback)
+  defp apply_event(run, {:prepare_qa, metadata}), do: InternalWorkflow.prepare_qa_feedback(run, metadata)
+  defp apply_event(run, {:resume_qa, id}), do: InternalWorkflow.resume_qa_feedback(run, id)
+  defp apply_event(run, {:stage_readiness, proof}), do: InternalWorkflow.stage_readiness(run, proof)
+  defp apply_event(run, :withdraw_readiness), do: InternalWorkflow.withdraw_readiness(run)
+  defp apply_event(run, :confirm_withdrawal), do: InternalWorkflow.confirm_withdrawal(run)
   defp apply_event(run, {:review_feedback, feedback}), do: InternalWorkflow.stage_review_feedback(run, feedback)
   defp apply_event(run, {:resume_review_feedback, id}), do: InternalWorkflow.resume_review_feedback(run, id)
 

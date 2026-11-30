@@ -64,6 +64,7 @@ defmodule SymphonyElixir.InternalWorkflow do
           | :publication_pending
           | :review_monitoring
           | :review_changes_requested
+          | :readiness_pending
           | :ready_for_test
   @type heads :: %{required(String.t()) => %{base: String.t(), head: String.t()}}
   @type artifact :: %{optional(:heads) => heads(), ref: String.t(), revision: String.t()}
@@ -306,14 +307,48 @@ defmodule SymphonyElixir.InternalWorkflow do
          true <- is_binary(actor) and actor == run.owner_id and is_map(binding),
          true <- binding == review_binding(run),
          true <- valid_feedback_text?(text),
-         true <- is_nil(run.qa_feedback) or run.qa_feedback == feedback do
-      {:ok, %{run | qa_feedback: feedback}}
+         true <- is_nil(run.qa_feedback) or Map.take(run.qa_feedback, [:actor, :binding, :text]) == feedback do
+      {:ok, %{run | qa_feedback: run.qa_feedback || feedback}}
     else
       false -> {:error, :invalid_qa_feedback}
     end
   end
 
   def record_qa_feedback(%__MODULE__{}, _feedback), do: {:error, :invalid_qa_feedback}
+
+  @doc "Persists the QA handoff before the host projects In Progress."
+  @spec prepare_qa_feedback(t(), map()) :: {:ok, t()} | {:error, :invalid_qa_feedback}
+  def prepare_qa_feedback(%{qa_feedback: %{binding: binding} = feedback} = run, metadata) do
+    keys = [:id, :findings_ref, :description_sha256]
+    unchanged = not Map.has_key?(feedback, :id) or Map.take(feedback, keys) == metadata
+
+    if binding == review_binding(run) and unchanged and Enum.all?(keys, &reference?(metadata[&1])) do
+      {:ok, %{run | qa_feedback: Map.merge(feedback, Map.take(metadata, [:id, :findings_ref, :description_sha256]))}}
+    else
+      {:error, :invalid_qa_feedback}
+    end
+  end
+
+  def prepare_qa_feedback(%__MODULE__{}, _metadata), do: {:error, :invalid_qa_feedback}
+
+  @doc "Resumes one authenticated QA correction after its tracker effect is confirmed."
+  @spec resume_qa_feedback(t(), String.t()) :: {:ok, t()} | {:error, :invalid_qa_feedback}
+  def resume_qa_feedback(%{qa_feedback: %{id: id, findings_ref: ref, binding: binding} = report} = run, id)
+      when run.phase in [:human_review, :code_complete, :review_monitoring, :ready_for_test] do
+    if binding == review_binding(run) do
+      feedback = run.review_feedback || %{history: [], pending: nil, reworking: false}
+      events = if feedback.pending, do: feedback.pending.events, else: []
+      feedback = %{feedback | pending: nil, history: feedback.history ++ events, reworking: true}
+      origin = %{actor: report.actor, report_id: id, kind: "operator_qa"}
+      origin = if events == [], do: origin, else: Map.put(origin, :review_event_ids, events)
+      correction = %{artifact: run.artifact, findings_ref: ref, provenance: origin}
+      {:ok, reset_correction(run, correction, feedback)}
+    else
+      {:error, :invalid_qa_feedback}
+    end
+  end
+
+  def resume_qa_feedback(%__MODULE__{}, _id), do: {:error, :invalid_qa_feedback}
 
   defp valid_feedback_text?(text) do
     is_binary(text) and byte_size(text) in 1..4096 and String.valid?(text) and String.trim(text) != ""
@@ -366,23 +401,7 @@ defmodule SymphonyElixir.InternalWorkflow do
         feedback = %{pending: nil, history: history ++ pending.events, reworking: true}
         correction = %{artifact: run.artifact, findings_ref: pending.findings_ref}
 
-        {:ok,
-         %{
-           run
-           | phase: :implementation,
-             status: :ready,
-             correction: correction,
-             review_feedback: feedback,
-             publication: nil,
-             qa_ref: nil,
-             demo_ref: nil,
-             artifact: nil,
-             review_ref: nil,
-             engineering_report: nil,
-             evidence: %{},
-             corrections: 0,
-             retries: 0
-         }}
+        {:ok, reset_correction(run, correction, feedback)}
 
       _unconfirmed ->
         {:error, :invalid_review_feedback}
@@ -391,14 +410,73 @@ defmodule SymphonyElixir.InternalWorkflow do
 
   def resume_review_feedback(%__MODULE__{}, _id), do: {:error, :invalid_review_feedback}
 
+  defp reset_correction(run, correction, feedback) do
+    %{
+      run
+      | phase: :implementation,
+        status: :ready,
+        correction: correction,
+        review_feedback: feedback,
+        publication: nil,
+        qa_ref: nil,
+        qa_feedback: nil,
+        demo_ref: nil,
+        artifact: nil,
+        review_ref: nil,
+        engineering_report: nil,
+        evidence: %{},
+        corrections: 0,
+        retries: 0
+    }
+  end
+
+  @doc "Stages a readiness intent before any tracker mutation."
+  @spec stage_readiness(t(), map()) :: {:ok, t()} | {:error, :invalid_readiness_observation}
+  def stage_readiness(%{phase: :review_monitoring, qa_feedback: nil, publication: publication} = run, proof) do
+    with %{id: id, binding: binding, qa_ref: qa_ref, evidence_ref: ref, description_sha256: description} <- proof,
+         true <- id == publication.id and binding == publication.binding and qa_ref == run.qa_ref,
+         true <- reference?(ref) and reference?(description),
+         true <- run.status in [{:parked, :review_monitoring}, {:parked, :readiness_pending}] do
+      publication = Map.put(publication, :readiness, proof)
+      {:ok, hold(%{run | publication: publication}, :readiness_pending)}
+    else
+      _unconfirmed -> {:error, :invalid_readiness_observation}
+    end
+  end
+
+  def stage_readiness(%__MODULE__{}, _proof), do: {:error, :invalid_readiness_observation}
+
+  @doc "Stages withdrawal when the observed readiness gates no longer hold."
+  @spec withdraw_readiness(t()) :: {:ok, t()} | {:error, :invalid_readiness_observation}
+  def withdraw_readiness(%{qa_feedback: nil, publication: %{readiness: proof} = publication} = run)
+      when run.phase in [:review_monitoring, :ready_for_test] do
+    publication = Map.put(publication, :readiness, Map.put(proof, :withdrawn, true))
+    {:ok, hold(%{run | phase: :review_monitoring, publication: publication}, :readiness_pending)}
+  end
+
+  def withdraw_readiness(%__MODULE__{}), do: {:error, :invalid_readiness_observation}
+
+  @doc "Completes a withdrawn readiness projection without authorizing a code change."
+  @spec confirm_withdrawal(t()) :: {:ok, t()} | {:error, :invalid_readiness_observation}
+  def confirm_withdrawal(%{phase: :review_monitoring, status: {:parked, :readiness_pending}, publication: %{readiness: %{withdrawn: true}} = publication} = run) do
+    {:ok, hold(%{run | publication: Map.delete(publication, :readiness)}, :review_monitoring)}
+  end
+
+  def confirm_withdrawal(%__MODULE__{}), do: {:error, :invalid_readiness_observation}
+
   @doc "Records readiness only after the host verifies all four review and environment conditions."
   @spec observe_readiness(t(), map()) :: {:ok, t()} | {:error, :invalid_readiness_observation}
   def observe_readiness(
         %__MODULE__{phase: :review_monitoring, publication: %{id: id, binding: binding}, qa_feedback: nil} = run,
         %{id: id, binding: binding, approvals: true, checks: true, threads: true, environment: true}
       )
-      when run.status == {:parked, :review_monitoring},
-      do: {:ok, hold(%{run | phase: :ready_for_test}, :ready_for_test)}
+      when run.status in [{:parked, :review_monitoring}, {:parked, :readiness_pending}] do
+    if get_in(run.publication, [:readiness, :withdrawn]) == true do
+      {:error, :invalid_readiness_observation}
+    else
+      {:ok, hold(%{run | phase: :ready_for_test}, :ready_for_test)}
+    end
+  end
 
   def observe_readiness(%__MODULE__{}, _observed), do: {:error, :invalid_readiness_observation}
 

@@ -49,7 +49,9 @@ defmodule SymphonyElixir.InternalPilotEvidence do
          {:ok, _investigation} <- optional(directory, run, :investigation, run.investigation_ref),
          {:ok, plan} <- optional(directory, run, :plan, run.plan_ref),
          {:ok, review} <- optional(directory, run, :review, run.review_ref),
-         {:ok, demo} <- optional(directory, run, :demo, run.demo_ref) do
+         {:ok, demo} <- optional(directory, run, :demo, run.demo_ref),
+         {:ok, _qa} <- optional(directory, run, :review, get_in(run.qa_feedback, [:findings_ref])),
+         {:ok, _ready} <- optional(directory, run, :readiness, get_in(run.publication, [:readiness, :evidence_ref])) do
       {:ok, %{plan: summary_record(plan), review: summary_record(review), demo_evidence: demo}}
     end
   end

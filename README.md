@@ -10,6 +10,7 @@ The [operator CLI](elixir/README.md#codex-operator-cli) accepts Jira references,
 The [registered engineering pilot](elixir/README.md#registered-multi-agent-engineering-pilot) brings the two together for scoped API and frontend fixtures.
 The [Code Complete publisher](elixir/README.md#approved-review-publication) reconciles review requests and Jira QA evidence after an explicit approval.
 The [review monitor](elixir/README.md#review-monitoring-and-corrections) returns verified changes requested to implementation with a durable handoff.
+The [readiness and QA gate](elixir/README.md#ready-for-test-and-qa-recovery) verifies current approvals, checks and environment evidence, and recovers owner-reported QA corrections.
 The independent [terminal console](tui/README.md) reads the running daemon's queue and session snapshots.
 The [Linear-to-Human-Review pilot](elixir/README.md#synthetic-linear-to-human-review-pilot) exercises the daemon and its isolated internal phases. Its [authenticated modes](elixir/README.md#authenticated-multi-agent-pilot) publish a verified test-repository diff, check results and, in multi-agent mode, the Gemini plan and Claude Code review on a scoped Linear issue with simulated Jira requirements.
 

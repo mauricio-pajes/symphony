@@ -683,6 +683,103 @@ and a fresh revision-bound Human Review. Enable the monitor on a real
 project after binding its execution adapter and authorized service
 profiles.
 
+### Ready for Test and QA recovery
+
+Engineering pilots can opt into `agent.internal_pilot.readiness_runner`
+and `ready_for_test_state_id` alongside the publication and review runners.
+The daemon stages the readiness evidence in its existing checkpoint before
+projecting Ready for Test. The trusted adapter rechecks the gates, removes
+only the configured AI/Human Changes Requested labels, updates Linear and
+reads back the state and labels. A final gate observation and local candidate
+check precede checkpoint confirmation. Unrelated labels are preserved.
+
+`support/readiness.py` is the reference GitHub/Jira/Linear adapter. It adds
+the following private settings to the publication/review profile:
+
+- `github.repositories[repo].base_branch`: the exact approved PR base branch.
+- `readiness.repositories[repo].branches[branch].minimum_approvals`:
+  the minimum number of approvals from the configured human reviewer pool.
+  Optional `required_reviewers` in that branch policy names mandatory
+  reviewers from the pool. The PR author, bots and earlier-head approvals
+  cannot satisfy this gate. Requesting a review does not count as approval.
+- `readiness.repositories[repo].branches[branch].checks`: required checks,
+  each with a `name` and trusted `app_id`, or a legacy status `creator`.
+- `readiness.repositories[repo].branches[branch].environment`: the expected
+  deployment `name`, exact `url` and allowed deployment/status `actors`.
+- `readiness.linear.ready_for_test_state_id`: a Ready for Test state in the
+  same team, with Linear's `started` type.
+
+Classic branch protection and active repository/organization rules can
+strengthen the configured approval and check requirements. An unconfigured
+required check, ambiguous result or unreadable rule holds the run. All
+review threads must be resolved, including threads on older commits.
+Checks must pass for the approved head and trusted source. Changes to
+`.github/workflows` prevent this adapter from certifying its own checks.
+Such changes require a separate trusted CI validation policy.
+
+The GitHub deployment adapter inspects the latest deployment in the target
+environment without filtering out other SHAs. Its latest status must be
+successful, match the exact candidate and URL, and come from a configured
+actor. An older successful deployment cannot mask a newer deployment of
+another candidate. Projects with different deployment provenance need a
+trusted project adapter with equivalent revision evidence. The observer
+does not create deployments. The Jira QA List must match the current
+publication intent and its previously observed receipt.
+
+The host protocol adds `observe_readiness`, `project_ready`,
+`observe_ready_projection`, `withdraw_ready` and `observe_withdrawal`.
+Readiness observations use a thirty-second idle cadence. Projection and QA
+steps use the existing five-second cadence; failed observations back off
+to at most sixty seconds. These checks do not use model tokens.
+
+Ready for Test continues to be observed. A confirmed regressed gate
+stages withdrawal, returns the issue to Human Review, and clears the local
+readiness intent after readback. This does not authorize a code change.
+A later valid observation can stage readiness again. A transient access
+failure records an unconfirmed observation and backs off, retaining the
+last confirmed tracker state rather than repeatedly moving the issue.
+Remote systems cannot
+be read and written atomically; drift is detected at the next observation.
+
+Submit a reproducible QA report through the authenticated operator endpoint:
+
+```bash
+symphony operator --port PORT --token-file /private/operator-key \
+  qa LINEAR_UUID CURRENT_PACKAGE --body-file /private/qa-report.md
+```
+
+The report is bound to the authenticated owner, run generation, requirements
+and candidate. Repeating the same report against that package is idempotent.
+The daemon persists a findings handoff before requesting In Progress through
+`project_qa_changes` and verifying `observe_qa_projection`. It then atomically
+resumes Implementation in the same run and retains the rejected diff and
+QA provenance. Pending PR findings join the QA handoff. Native validation,
+independent review and demo run again, and the new package requires another
+owner approval. An older package cannot reopen the corrected run.
+A QA report arriving during Code Complete interrupts the host publication
+task at the next poll and takes priority over publication completion.
+Already applied remote effects cannot be undone by cancellation; the report
+still prevents readiness confirmation and requires a corrected package.
+
+The runner executes outside the issue workspace in the existing private
+scratch directory with the host environment allowlist. Keep the wrapper,
+adapter and policy outside agent-writable paths. Restore verifies the
+content-addressed readiness and QA evidence before performing effects.
+Merge, deployment and Done remain manual.
+
+```bash
+python3 test/support/readiness_test.py
+python3 test/support/engineering_pilot.py --readiness \
+  --socket /path/to/docker.sock --image "$PYTHON_IMAGE_ID"
+python3 test/support/engineering_pilot.py --qa-publication \
+  --socket /path/to/docker.sock --image "$PYTHON_IMAGE_ID"
+```
+
+The integration harness uses real daemon processes and isolated workers,
+with synthetic tracker, provider, PR, check and environment responses. It
+tests missing gates, lost acknowledgements at Ready for Test and QA,
+restart recovery, readiness withdrawal and renewed Human Review.
+
 ### Minimal workflow example
 
 Minimal example:

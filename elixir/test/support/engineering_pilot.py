@@ -33,6 +33,9 @@ class EngineeringFixture(operator.OperatorFixture):
         self.feedback_labels = []
 
     def request(self, query, variables):
+        if query in ("query LifecycleFixture", "mutation LifecycleFixture"):
+            from readiness_pilot import respond
+            return respond(self, query, variables)
         if query == "mutation ReviewProjectionFixture":
             assert self.exists and self.state_id in (pilot.REVIEW, pilot.PROGRESS)
             if self.state_id == pilot.REVIEW:
@@ -193,9 +196,15 @@ def run(args, scenario, root, server, case):
             erlang_bin = Path(shutil.which("escript")).resolve().parent
             restricted_path = f"{erlang_bin}:/usr/bin:/bin:/usr/sbin:/sbin"
     extras = f"    in_progress_state_id: {pilot.PROGRESS}\n"
-    if args.monitor:
+    if args.monitor or args.readiness:
         runner = monitor_runner(root, server)
+        if args.readiness:
+            from readiness_pilot import write_runner
+            runner = write_runner(root, server, runner, hold_publication=args.qa_publication)
         extras += f"    publication_runner: {json.dumps(str(runner))}\n    review_runner: {json.dumps(str(runner))}\n"
+        if args.readiness:
+            from readiness_pilot import READY
+            extras += f"    readiness_runner: {json.dumps(str(runner))}\n    ready_for_test_state_id: {READY}\n"
     if scenario != "scope":
         runner = binary_dir / "record-demo"
         write_demo(runner, scenario)
@@ -289,6 +298,10 @@ def run(args, scenario, root, server, case):
         command("approve", operator.ISSUE, reviewed["package"], error="review_package_unconfirmed")
         fixture.description = original
         assert command("approve", operator.ISSUE, reviewed["package"])["phase"] == "code_complete"
+        if args.readiness:
+            from readiness_pilot import exercise
+            exercise(args, root, fixture, workflow, port, log, daemon, command, reviewed, calls)
+            return
         if args.monitor:
             assert fixture.projected_feedback.wait(45), (root / "review-calls").read_text()
             assert fixture.feedback_writes == 1 and fixture.state_id == pilot.PROGRESS
@@ -325,9 +338,14 @@ def main():
     parser.add_argument("--real-providers", action="store_true", help="run actual providers with synthetic prompts")
     parser.add_argument("--scenario", choices=["api", "ui", "denied", "unavailable", "scope"])
     parser.add_argument("--monitor", action="store_true", help="test a review correction across a restart")
+    parser.add_argument("--readiness", action="store_true", help="test readiness, withdrawal and QA restart recovery")
+    parser.add_argument("--qa-publication", action="store_true", help="test QA arriving during approved publication")
     args = parser.parse_args()
+    if args.qa_publication:
+        args.readiness = True
     args.binary = args.binary.resolve()
-    if args.monitor:
+    if args.monitor or args.readiness:
+        assert not (args.monitor and args.readiness)
         assert not args.real_providers
         args.scenario = "api"
     if args.real_providers:
@@ -346,6 +364,9 @@ def main():
             root = Path(directory)
             with ThreadingHTTPServer(("127.0.0.1", 0), pilot.Handler) as server:
                 server.fixture = EngineeringFixture(scenario, root)
+                if args.readiness:
+                    from readiness_pilot import configure_fixture
+                    configure_fixture(server.fixture)
                 thread = threading.Thread(target=server.serve_forever, daemon=True)
                 thread.start()
                 try:

@@ -153,7 +153,7 @@ def linear_client(settings):
     return graphql
 
 
-def read_projection(request, profile, graphql):
+def read_projection(request, profile, graphql, allowed_states=()):
     config = profile["review_monitor"]["linear"]
     data = graphql(ISSUE, {
         "id": request["issue_id"], "ai": config["ai_label_id"], "human": config["human_label_id"],
@@ -178,7 +178,7 @@ def read_projection(request, profile, graphql):
     if (progress["id"] != config["in_progress_state_id"] or progress["type"] != "started"
             or progress["team"]["id"] != config["team_id"]):
         raise ValueError("The configured state differs from Linear.")
-    if issue["state"]["id"] not in (config["human_review_state_id"], config["in_progress_state_id"]):
+    if issue["state"]["id"] not in (config["human_review_state_id"], config["in_progress_state_id"], *allowed_states):
         raise ValueError("The issue is outside the review correction states.")
     return issue
 

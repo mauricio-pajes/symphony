@@ -20,6 +20,7 @@ defmodule SymphonyElixir.InternalPilot do
   alias SymphonyElixir.InternalPilotProviders, as: Providers
   alias SymphonyElixir.InternalPilotRepository, as: Repository
   alias SymphonyElixir.InternalPublication
+  alias SymphonyElixir.InternalReadiness
   alias SymphonyElixir.InternalReviewMonitor
   alias SymphonyElixir.InternalReviewVideo
   alias SymphonyElixir.Jira.Client, as: Jira
@@ -35,7 +36,7 @@ defmodule SymphonyElixir.InternalPilot do
   @demo_modes [:api_demo, :ui_filter, :ui_sort]
   @independent_modes [:multi_agent | @demo_modes]
   @engineering_modes ["engineering_api", "engineering_ui", "engineering_scope"]
-  @pilot_options ~w(implementation demo_runner frontend_runner queue_since in_progress_state_id inline_demos publication_runner review_runner)
+  @pilot_options ~w(implementation demo_runner frontend_runner queue_since in_progress_state_id inline_demos publication_runner review_runner readiness_runner ready_for_test_state_id)
   @provider_retry_delays [5_000, 15_000]
   @retryable_provider_errors [
     :gemini_pilot_invalid_plan,
@@ -113,7 +114,7 @@ defmodule SymphonyElixir.InternalPilot do
 
   defp operator_action("status", _params, run, _binding, id, _target), do: {:ok, operator_summary(run, id)}
 
-  defp operator_action("approve", %{"package" => id}, %{phase: phase} = run, _binding, id, _target)
+  defp operator_action("approve", %{"package" => id}, %{phase: phase, qa_feedback: nil} = run, _binding, id, _target)
        when phase in [:code_complete, :review_monitoring, :ready_for_test],
        do: {:ok, operator_summary(run, id)}
 
@@ -195,6 +196,7 @@ defmodule SymphonyElixir.InternalPilot do
       issue_id: settings["issue_id"],
       review_id: settings["human_review_state_id"],
       progress_id: settings["in_progress_state_id"],
+      ready_id: settings["ready_for_test_state_id"],
       tracker: config.tracker
     }
 
@@ -220,6 +222,7 @@ defmodule SymphonyElixir.InternalPilot do
           publisher: settings["publication_runner"],
           attempted: nil,
           monitor: settings["review_runner"],
+          readiness: settings["readiness_runner"],
           poll_delay: 5_000,
           poll_after: System.monotonic_time(:millisecond)
         },
@@ -241,8 +244,8 @@ defmodule SymphonyElixir.InternalPilot do
       pinned(config) != pilot.config ->
         stop(pilot, :pilot_configuration_changed)
 
-      pilot.reason in [:human_review, :review_monitoring, :review_projection_unconfirmed, :review_observation_unconfirmed] ->
-        pilot |> maybe_publish(supervisor) |> maybe_monitor(supervisor)
+      pilot.reason in [:human_review, :review_monitoring, :ready_for_test, :review_projection_unconfirmed, :review_observation_unconfirmed] ->
+        pilot |> interrupt_publication_for_qa() |> maybe_publish(supervisor) |> maybe_monitor(supervisor)
 
       true ->
         observe(pilot, supervisor, Linear.read(pilot.scope))
@@ -652,6 +655,7 @@ defmodule SymphonyElixir.InternalPilot do
   defp running_phase(%{prepared: nil, run: %{phase: :review}}), do: {:claude, "Claude Code is reviewing the diff"}
   defp running_phase(%{prepared: nil, run: %{phase: :code_complete}}), do: {nil, "Publishing approved review and QA evidence"}
   defp running_phase(%{prepared: nil, run: %{phase: :review_monitoring}}), do: {nil, "Checking pull request reviews"}
+  defp running_phase(%{prepared: nil, run: %{phase: :ready_for_test}}), do: {nil, "Checking Ready for Test gates"}
   defp running_phase(%{prepared: nil, mode: :scope_fixture}), do: {:codex, "Codex is assessing the unclear scope"}
 
   defp running_phase(%{prepared: nil, run: %{phase: phase}, mode: :api_demo}) when phase in [:demo, :human_review],
@@ -1083,7 +1087,7 @@ defmodule SymphonyElixir.InternalPilot do
 
   defp observe_review_checkpoint(pilot) do
     with {:ok, item} <- Linear.read(pilot.scope),
-         true <- item.state_id == pilot.scope.review_id,
+         true <- item.state_id in [pilot.scope.review_id, pilot.scope.ready_id],
          {:ok, %{status: :human_review} = record} <- InternalAdmission.lookup(pilot.journal, journal_scope(pilot)),
          {:ok, observed} <- checkpoint_observation(pilot, item),
          {:ok, run} <- InternalCheckpoint.restore(record, observed),
@@ -1115,7 +1119,31 @@ defmodule SymphonyElixir.InternalPilot do
 
   defp maybe_publish(pilot, _supervisor), do: pilot
 
-  defp finish_publication(pilot, {:ok, observation}, config) do
+  defp finish_publication(pilot, result, config) do
+    case observe_review_checkpoint(pilot) do
+      {:ok, %{qa_feedback: report} = run, _observed, item} when not is_nil(report) ->
+        %{pilot | run: run, item: item, reason: :review_monitoring}
+
+      _unconfirmed ->
+        settle_publication(pilot, result, config)
+    end
+  end
+
+  defp interrupt_publication_for_qa(%{task: %Task{} = task, run: %{phase: :code_complete}} = pilot) do
+    case observe_review_checkpoint(pilot) do
+      {:ok, %{qa_feedback: report} = run, _observed, item} when not is_nil(report) ->
+        Task.shutdown(task, :brutal_kill)
+        log(pilot, "interrupted publication for authenticated QA feedback")
+        %{pilot | task: nil, run: run, item: item, reason: :review_monitoring}
+
+      _unconfirmed ->
+        pilot
+    end
+  end
+
+  defp interrupt_publication_for_qa(pilot), do: pilot
+
+  defp settle_publication(pilot, {:ok, observation}, config) do
     with true <- pinned(config) == pilot.config,
          {:ok, _run, current, item} <- observe_review_checkpoint(pilot),
          event = {:published, observation},
@@ -1127,7 +1155,7 @@ defmodule SymphonyElixir.InternalPilot do
     end
   end
 
-  defp finish_publication(pilot, {:error, reason}, _config), do: %{pilot | reason: reason}
+  defp settle_publication(pilot, {:error, reason}, _config), do: %{pilot | reason: reason}
 
   defp maybe_monitor(%{effects: %{monitor: runner, poll_after: due}, task: nil} = pilot, supervisor)
        when is_binary(runner) do
@@ -1145,10 +1173,10 @@ defmodule SymphonyElixir.InternalPilot do
     pilot = %{pilot | effects: %{pilot.effects | poll_after: due}}
 
     with {:ok, run, _observed, item} <- observe_monitor_checkpoint(pilot),
-         true <- run.phase == :review_monitoring do
+         true <- monitorable?(run, pilot.effects) do
       task =
         Task.Supervisor.async_nolink(supervisor, fn ->
-          {:review_monitor, monitor_step(run, pilot.workspace, runner)}
+          {:review_monitor, monitor_step(run, pilot.workspace, runner, pilot.effects.readiness)}
         end)
 
       %{pilot | run: run, item: item, task: task, prepared: nil, started_at: DateTime.utc_now()}
@@ -1158,10 +1186,37 @@ defmodule SymphonyElixir.InternalPilot do
     end
   end
 
-  defp monitor_step(%{review_feedback: %{pending: pending}} = run, workspace, runner) when not is_nil(pending),
+  defp monitorable?(run, effects) do
+    run.phase in [:review_monitoring, :ready_for_test] or
+      (not is_nil(run.qa_feedback) and is_binary(effects.readiness))
+  end
+
+  defp monitor_step(%{qa_feedback: %{id: _id}} = run, workspace, _runner, readiness) when is_binary(readiness),
+    do: {:qa_projection, InternalReadiness.project_qa(run, workspace, readiness)}
+
+  defp monitor_step(%{qa_feedback: feedback}, _workspace, _runner, readiness)
+       when not is_nil(feedback) and is_binary(readiness), do: {:qa_prepare, feedback}
+
+  defp monitor_step(%{publication: %{readiness: %{withdrawn: true}}} = run, workspace, _runner, readiness),
+    do: {:withdrawal, InternalReadiness.withdraw(run, workspace, readiness)}
+
+  defp monitor_step(%{phase: :ready_for_test} = run, workspace, _runner, readiness),
+    do: {:drift, InternalReadiness.observe(run, workspace, readiness)}
+
+  defp monitor_step(%{publication: %{readiness: _proof}} = run, workspace, _runner, readiness),
+    do: {:ready_projection, InternalReadiness.project(run, workspace, readiness)}
+
+  defp monitor_step(%{review_feedback: %{pending: pending}} = run, workspace, runner, _readiness) when not is_nil(pending),
     do: {:projection, InternalReviewMonitor.project(run, workspace, runner)}
 
-  defp monitor_step(run, workspace, runner), do: {:snapshot, InternalReviewMonitor.observe(run, workspace, runner)}
+  defp monitor_step(%{phase: :review_monitoring} = run, workspace, runner, readiness) do
+    case InternalReviewMonitor.observe(run, workspace, runner) do
+      {:ok, nil} when is_binary(readiness) -> {:readiness, InternalReadiness.observe(run, workspace, readiness)}
+      result -> {:snapshot, result}
+    end
+  end
+
+  defp monitor_step(_run, _workspace, _runner, _readiness), do: :waiting_for_publication
 
   defp finish_monitor(pilot, result, config) do
     next =
@@ -1174,16 +1229,87 @@ defmodule SymphonyElixir.InternalPilot do
 
     failed? = next.reason in [:review_observation_unconfirmed, :review_projection_unconfirmed]
     if failed?, do: log(next, "review observation held reason=#{next.reason}")
-    defer_monitor(next, failed?)
+    defer_monitor(next, failed?, monitor_idle(result))
   end
 
-  defp defer_monitor(pilot, failed?) do
-    delay = if failed?, do: min(pilot.effects.poll_delay * 3, 60_000), else: 5_000
+  defp monitor_idle({:readiness, {:ok, nil}}), do: 30_000
+  defp monitor_idle({:drift, {:ok, %{} = _proof}}), do: 30_000
+  defp monitor_idle(_result), do: 5_000
+
+  defp defer_monitor(pilot, failed?, idle \\ 5_000) do
+    delay = if failed?, do: min(pilot.effects.poll_delay * 3, 60_000), else: idle
     effects = %{pilot.effects | poll_delay: delay, poll_after: System.monotonic_time(:millisecond) + delay}
     %{pilot | effects: effects}
   end
 
   defp settle_monitor(pilot, {:snapshot, {:ok, nil}}, _observed), do: %{pilot | reason: :review_monitoring}
+  defp settle_monitor(pilot, :waiting_for_publication, _observed), do: %{pilot | reason: :human_review}
+
+  defp settle_monitor(pilot, {:qa_prepare, report}, observed) do
+    id = digest(Jason.encode!([approval_id(report.binding), report.actor, report.text]))
+    text = qa_findings(pilot.run, report.text)
+    evidence = %{summary: text, revision: pilot.run.artifact.revision, verdict: "changes_requested", actor: report.actor}
+
+    with {:ok, ref} <- save_evidence(pilot, :review, evidence),
+         metadata = %{id: id, findings_ref: ref, description_sha256: digest(pilot.item.issue.description)},
+         {:ok, next} <- monitor_transition(pilot, observed, {:prepare_qa, metadata}) do
+      %{pilot | run: next, reason: :review_monitoring}
+    else
+      _unconfirmed -> %{pilot | reason: :review_observation_unconfirmed}
+    end
+  end
+
+  defp settle_monitor(pilot, {:qa_projection, :ok}, observed) do
+    resume_correction(pilot, {:resume_qa, pilot.run.qa_feedback.id}, observed)
+  end
+
+  defp settle_monitor(pilot, {:readiness, {:ok, nil}}, _observed), do: %{pilot | reason: :review_monitoring}
+
+  defp settle_monitor(pilot, {:readiness, {:ok, proof}}, observed) do
+    with {:ok, ref} <- save_evidence(pilot, :readiness, proof.observation),
+         proof = proof |> Map.delete(:observation) |> Map.put(:evidence_ref, ref),
+         proof = Map.put(proof, :description_sha256, digest(pilot.item.issue.description)),
+         {:ok, next} <- monitor_transition(pilot, observed, {:stage_readiness, proof}) do
+      %{pilot | run: next, reason: :review_monitoring}
+    else
+      _unconfirmed -> %{pilot | reason: :review_observation_unconfirmed}
+    end
+  end
+
+  defp settle_monitor(pilot, {:ready_projection, :ok}, observed) do
+    binding = pilot.run.publication.binding
+    proof = %{id: pilot.run.publication.id, binding: binding, approvals: true, checks: true, threads: true, environment: true}
+
+    with true <- pilot.item.state_id == pilot.scope.ready_id,
+         {:ok, next} <- monitor_transition(pilot, observed, {:ready_for_test, proof}) do
+      log(pilot, "confirmed Ready for Test and cleared correction labels")
+      %{pilot | run: next, reason: :ready_for_test}
+    else
+      _unconfirmed -> %{pilot | reason: :review_observation_unconfirmed}
+    end
+  end
+
+  defp settle_monitor(pilot, {:drift, {:ok, %{} = _proof}}, _observed), do: %{pilot | reason: :ready_for_test}
+
+  defp settle_monitor(pilot, {:drift, {:ok, nil}}, observed),
+    do: settle_monitor(pilot, {:ready_projection, :drift}, observed)
+
+  defp settle_monitor(pilot, {:ready_projection, :drift}, observed) do
+    case monitor_transition(pilot, observed, :withdraw_readiness) do
+      {:ok, next} -> %{pilot | run: next, reason: :review_monitoring}
+      _unconfirmed -> %{pilot | reason: :review_observation_unconfirmed}
+    end
+  end
+
+  defp settle_monitor(pilot, {:withdrawal, :ok}, observed) do
+    with true <- pilot.item.state_id == pilot.scope.review_id,
+         {:ok, next} <- monitor_transition(pilot, observed, :confirm_withdrawal) do
+      log(pilot, "withdrew Ready for Test; waiting for current gates")
+      %{pilot | run: next, reason: :review_monitoring}
+    else
+      _unconfirmed -> %{pilot | reason: :review_observation_unconfirmed}
+    end
+  end
 
   defp settle_monitor(pilot, {:snapshot, {:ok, feedback}}, observed) do
     evidence = %{summary: feedback.summary, revision: pilot.run.artifact.revision, verdict: "changes_requested"}
@@ -1203,32 +1329,44 @@ defmodule SymphonyElixir.InternalPilot do
     do: settle_monitor(pilot, {:snapshot, {:ok, feedback}}, observed)
 
   defp settle_monitor(%{run: %{review_feedback: %{pending: pending}}} = pilot, {:projection, :ok}, observed) do
+    resume_correction(pilot, {:resume_review_feedback, pending.id}, observed)
+  end
+
+  defp settle_monitor(pilot, {:projection, _unconfirmed}, _observed), do: %{pilot | reason: :review_projection_unconfirmed}
+  defp settle_monitor(pilot, _unconfirmed, _observed), do: %{pilot | reason: :review_observation_unconfirmed}
+
+  defp monitor_transition(pilot, observed, event),
+    do: InternalCheckpoint.transition(pilot.journal, journal_scope(pilot), observed, event)
+
+  defp qa_findings(%{review_feedback: %{pending: %{summary: summary}}}, text),
+    do: "QA report:\n#{text}\nPending review findings:\n#{summary}"
+
+  defp qa_findings(_run, text), do: text
+
+  defp resume_correction(pilot, event, observed) do
     with true <- pilot.item.state_id == pilot.scope.progress_id,
          {:ok, next} <-
            InternalCheckpoint.transition(
              pilot.journal,
              journal_scope(pilot),
              observed,
-             {:resume_review_feedback, pending.id}
+             event
            ),
          {:ok, restored} <- restore_handoffs(pilot, next) do
-      log(pilot, "confirmed review labels and In Progress; resuming implementation")
+      log(pilot, "confirmed In Progress; resuming implementation")
       %{restored | run: next, source: source(pilot.item), reason: nil, proposal: nil, effects: %{pilot.effects | attempted: nil}}
     else
       _unconfirmed -> %{pilot | reason: :review_projection_unconfirmed}
     end
   end
 
-  defp settle_monitor(pilot, {:projection, _unconfirmed}, _observed), do: %{pilot | reason: :review_projection_unconfirmed}
-  defp settle_monitor(pilot, _unconfirmed, _observed), do: %{pilot | reason: :review_observation_unconfirmed}
-
   defp observe_monitor_checkpoint(pilot) do
     with {:ok, item} <- Linear.read(pilot.scope),
-         true <- item.state_id in [pilot.scope.review_id, pilot.scope.progress_id],
+         true <- item.state_id in [pilot.scope.review_id, pilot.scope.progress_id, pilot.scope.ready_id],
          {:ok, %{status: :human_review} = record} <- InternalAdmission.lookup(pilot.journal, journal_scope(pilot)),
          {:ok, observed} <- checkpoint_observation(pilot, item),
          {:ok, run} <- InternalCheckpoint.restore(record, observed),
-         true <- item.state_id == pilot.scope.review_id or not is_nil(run.review_feedback),
+         true <- item.state_id != pilot.scope.progress_id or not is_nil(run.review_feedback) or not is_nil(run.qa_feedback),
          {:ok, restored} <- restore_handoffs(%{pilot | item: item}, run),
          :ok <- verify_engineering_projection(restored, run) do
       {:ok, run, observed, item}
@@ -1489,8 +1627,8 @@ defmodule SymphonyElixir.InternalPilot do
     end
   end
 
-  defp registered_line(%{review_id: review, progress_id: progress}, %{state_id: state}, description)
-       when state in [review, progress] do
+  defp registered_line(%{review_id: review, progress_id: progress, ready_id: ready}, %{state_id: state}, description)
+       when state in [review, progress, ready] do
     hd(String.split(description, "\n", parts: 2))
   end
 
@@ -1732,8 +1870,17 @@ defmodule SymphonyElixir.InternalPilot do
 
   defp optional_effects?(mode, settings) do
     inline_demos?(mode, settings) and publication_runner?(mode, Map.get(settings, "publication_runner")) and
-      review_runner?(mode, settings)
+      review_runner?(mode, settings) and readiness_runner?(mode, settings)
   end
+
+  defp readiness_runner?(mode, %{"readiness_runner" => runner, "ready_for_test_state_id" => ready} = settings) do
+    mode in ["engineering_api", "engineering_ui"] and absolute?(runner) and uuid?(ready) and
+      absolute?(settings["review_runner"]) and absolute?(settings["publication_runner"]) and
+      ready not in [settings["human_review_state_id"], settings["in_progress_state_id"]]
+  end
+
+  defp readiness_runner?(_mode, settings),
+    do: not Map.has_key?(settings, "readiness_runner") and not Map.has_key?(settings, "ready_for_test_state_id")
 
   defp review_runner?(mode, %{"review_runner" => runner, "in_progress_state_id" => progress}),
     do: mode in ["engineering_api", "engineering_ui"] and absolute?(runner) and uuid?(progress)

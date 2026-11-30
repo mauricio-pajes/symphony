@@ -18,6 +18,47 @@ defmodule SymphonyElixir.InternalCheckpointTest do
   @outcome %{version: 1, status: :succeeded}
 
   @tag :tmp_dir
+  test "recovers staged readiness and an immutable QA report before reopening", %{tmp_dir: tmp_dir} do
+    {state, workspace, journal} = journal(tmp_dir)
+    {:ok, run} = InternalWorkflow.new(@identity)
+    {:ok, encoded} = InternalCheckpoint.encode(run)
+    :ok = InternalAdmission.admit(journal, @scope, "run", "workspace", encoded)
+    run = Enum.reduce(review_steps(), run, &commit(journal, &2, &1))
+    :ok = InternalAdmission.confirm_review(journal, @scope, {"run", 7})
+    binding = InternalWorkflow.review_binding(run)
+    observed = observation(@artifact)
+    approval = %{actor: "owner", ref: "approval", binding: binding}
+    {:ok, approved} = InternalCheckpoint.transition(journal, @scope, observed, {:approve, approval, binding})
+    publication = %{id: approved.publication.id, binding: binding, review_refs: %{"example/store" => "pr"}, qa_ref: "qa"}
+    {:ok, _monitoring} = InternalCheckpoint.transition(journal, @scope, observed, {:published, publication})
+    proof = %{id: publication.id, binding: binding, qa_ref: "qa", evidence_ref: "proof", description_sha256: "description"}
+    assert {:ok, pending} = InternalCheckpoint.transition(journal, @scope, observed, {:stage_readiness, proof})
+    {:ok, restarted} = InternalAdmission.open(state, workspace, "ready-boot")
+    {:ok, record} = InternalAdmission.lookup(restarted, @scope)
+    assert {:ok, ^pending} = InternalCheckpoint.restore(record, observed)
+    gates = %{id: publication.id, binding: binding, approvals: true, checks: true, threads: true, environment: true}
+    assert {:ok, _ready} = InternalCheckpoint.transition(restarted, @scope, observed, {:ready_for_test, gates})
+    assert {:ok, _withdrawn} = InternalCheckpoint.transition(restarted, @scope, observed, :withdraw_readiness)
+    assert {:ok, _monitoring} = InternalCheckpoint.transition(restarted, @scope, observed, :confirm_withdrawal)
+    assert {:ok, _pending} = InternalCheckpoint.transition(restarted, @scope, observed, {:stage_readiness, proof})
+    assert {:ok, _ready} = InternalCheckpoint.transition(restarted, @scope, observed, {:ready_for_test, gates})
+    report = %{actor: "owner", binding: binding, text: "Reproduce the empty response"}
+    assert {:ok, _captured} = InternalCheckpoint.transition(restarted, @scope, observed, {:qa, report})
+    metadata = %{id: "report", findings_ref: "findings", description_sha256: "description"}
+    assert {:ok, staged} = InternalCheckpoint.transition(restarted, @scope, observed, {:prepare_qa, metadata})
+    {:ok, restarted} = InternalAdmission.open(state, workspace, "qa-boot")
+    {:ok, record} = InternalAdmission.lookup(restarted, @scope)
+    assert record.status == :human_review
+    assert {:ok, ^staged} = InternalCheckpoint.restore(record, observed)
+    assert {:ok, ready} = InternalCheckpoint.transition(restarted, @scope, observed, {:resume_qa, "report"})
+    assert ready.correction.provenance.actor == "owner"
+    assert {:ok, record} = InternalAdmission.lookup(restarted, @scope)
+    assert record.status == :ready and record.boot_id == "qa-boot"
+    replay = InternalCheckpoint.transition(restarted, @scope, observed, {:resume_qa, "report"})
+    assert replay == {:error, :checkpoint_unconfirmed}
+  end
+
+  @tag :tmp_dir
   test "recovers pending review findings and atomically reopens one implementation", %{tmp_dir: tmp_dir} do
     {state, workspace, journal} = journal(tmp_dir)
     {:ok, run} = InternalWorkflow.new(@identity)
