@@ -97,7 +97,7 @@ defmodule SymphonyElixir.AgentRouting do
   end
 
   defp explicit_criteria?(requirements) do
-    case Regex.run(~r/(?:^|\n)[ \t#*]*(?:acceptance criteria|criterios de aceptaci[oó]n)[ \t*:]*([^\n]*)(?:\n(.*))?\z/isu, requirements) do
+    case Regex.run(~r/(?:^|\n)[ \t#*]*(?:acceptance criteria|criterios de aceptaci[oó]n|expected behaviou?r)[ \t*:]*([^\n]*)(?:\n(.*))?\z/isu, requirements) do
       [_match, inline | rest] -> Regex.match?(~r/[^\s:*#]/u, Enum.join([inline | rest], "\n"))
       _ -> false
     end

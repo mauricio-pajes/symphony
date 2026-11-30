@@ -8,11 +8,15 @@ defmodule SymphonyElixir.InternalContainerWorker do
   independently. The caller supplies trusted commands, images, and workspaces.
   """
 
+  require Logger
+
   alias SymphonyElixir.{InternalAdmission, InternalWorkflow, PathSafety}
 
   @api "/v1.47"
   @label "io.symphony.phase-lease"
-  @control_timeout_ms 5_000
+  # Docker Desktop can take several seconds to answer while native checks use
+  # its VM. Keep control calls bounded without treating a busy engine as absent.
+  @control_timeout_ms 15_000
   @max_wait_ms 1_800_000
   @max_result_bytes 8192
   @outcome_statuses %{
@@ -26,7 +30,12 @@ defmodule SymphonyElixir.InternalContainerWorker do
   defstruct @enforce_keys
 
   @opaque t :: %__MODULE__{socket: Path.t(), engine_id: String.t(), workspace_root: Path.t()}
-  @type command :: %{optional(:validation_scratch) => boolean(), image: String.t(), argv: [String.t()]}
+  @type command :: %{
+          optional(:validation_scratch) => boolean(),
+          optional(:protect_git) => boolean(),
+          image: String.t(),
+          argv: [String.t()]
+        }
   @opaque lease :: %{attempt_id: InternalAdmission.attempt_id(), identity: String.t()}
   @type candidate :: %{version: 1, status: :succeeded | :retryable | :blocked | :changes_requested}
   @opaque result :: %{attempt_id: InternalAdmission.attempt_id(), identity: String.t(), candidate: candidate() | nil}
@@ -67,6 +76,7 @@ defmodule SymphonyElixir.InternalContainerWorker do
          :ok <- validate_binding(journal, scope, attempt.id, stat),
          :ok <- check_engine(worker),
          :ok <- check_command(worker, command),
+         :ok <- check_protected_git(path, command),
          opts = container_options(worker, path, stat, attempt, command),
          :ok <- InternalAdmission.reserve(journal, scope, attempt.id),
          {:ok, id} <- create_container(worker, attempt.id, opts),
@@ -210,24 +220,71 @@ defmodule SymphonyElixir.InternalContainerWorker do
         Memory: if(scratch, do: 4_294_967_296, else: 536_870_912),
         LogConfig: %{Type: "local", Config: %{"max-size" => "64k", "max-file" => "1", "compress" => "false"}},
         Tmpfs: %{"/tmp" => validation_tmpfs(scratch)},
-        Mounts: [
-          %{
-            Type: "bind",
-            Source: path,
-            Target: "/workspace",
-            ReadOnly: attempt.write_mode != :workspace_write,
-            BindOptions: %{NonRecursive: true, Propagation: "rprivate"}
-          }
-        ]
+        Mounts:
+          [
+            %{
+              Type: "bind",
+              Source: path,
+              Target: "/workspace",
+              ReadOnly: attempt.write_mode != :workspace_write,
+              BindOptions: %{NonRecursive: true, Propagation: "rprivate"}
+            }
+          ] ++ protected_git_mount(path, command)
       }
     }
   end
 
+  defp check_protected_git(path, %{protect_git: true}) do
+    case File.lstat(Path.join(path, ".git")) do
+      {:ok, %{type: :directory}} -> :ok
+      _invalid -> {:error, :invalid_protected_git}
+    end
+  end
+
+  defp check_protected_git(_path, command) do
+    if Map.get(command, :protect_git, false) == false, do: :ok, else: {:error, :invalid_protected_git}
+  end
+
+  defp protected_git_mount(path, %{protect_git: true}) do
+    [%{Type: "bind", Source: Path.join(path, ".git"), Target: "/workspace/.git", ReadOnly: true, BindOptions: %{NonRecursive: true, Propagation: "rprivate"}}]
+  end
+
+  defp protected_git_mount(_path, _command), do: []
+
   defp validation_tmpfs(true), do: "rw,nosuid,nodev,size=2147483648"
   defp validation_tmpfs(false), do: "rw,noexec,nosuid,nodev,size=67108864"
 
+  @doc "Reads bounded native-check stderr from the bound container before it is drained."
+  @spec stderr(t(), lease()) :: {:ok, String.t()} | {:error, term()}
+  def stderr(worker, %{attempt_id: attempt_id, identity: identity}) do
+    with {:ok, id} <- container_id(worker, identity),
+         :ok <- check_engine(worker),
+         {:ok, {:present, ^id}} <- inspect_container(worker, attempt_id, id),
+         {:ok, bytes} <- request(worker.socket, :get, "/containers/" <> id <> "/logs?stderr=true&tail=200", 200, into: &collect_log/2, decode_body: false, compressed: false),
+         {:ok, logs} <- decode_log(bytes, ""),
+         true <- String.valid?(logs) do
+      {:ok, logs}
+    else
+      _unconfirmed -> {:error, :container_log_unconfirmed}
+    end
+  end
+
+  defp collect_log({:data, chunk}, {request, response}) do
+    if is_binary(response.body) and byte_size(response.body) + byte_size(chunk) <= 262_144 do
+      {:cont, {request, %{response | body: response.body <> chunk}}}
+    else
+      {:halt, {request, %{response | body: :log_too_large}}}
+    end
+  end
+
+  defp decode_log(<<>>, acc), do: {:ok, acc}
+  defp decode_log(<<2, 0, 0, 0, size::32, entry::binary-size(size), rest::binary>>, acc), do: decode_log(rest, acc <> entry)
+  defp decode_log(_invalid, _acc), do: {:error, :invalid_container_log}
+
   defp terminal_outcome(worker, id, 0) do
-    path = "/containers/" <> id <> "/logs?stdout=true&tail=1"
+    # Docker applies tail across both streams before filtering. A later stderr
+    # line must not hide the one stdout protocol record.
+    path = "/containers/" <> id <> "/logs?stdout=true&tail=all"
 
     with {:ok, <<1, 0, 0, 0, size::32, entry::binary-size(size)>>} <-
            request(worker.socket, :get, path, 200, into: &collect_result/2, decode_body: false, compressed: false),
@@ -326,7 +383,7 @@ defmodule SymphonyElixir.InternalContainerWorker do
   defp request(socket, method, path, success, opts \\ []) do
     defaults = [
       method: method,
-      url: "http://" <> @api <> path,
+      url: "http://localhost" <> @api <> path,
       unix_socket: socket,
       redirect: false,
       retry: false,
@@ -344,8 +401,12 @@ defmodule SymphonyElixir.InternalContainerWorker do
       {:ok, %{status: status}} ->
         {:error, {:container_engine_status, status}}
 
-      {:error, _reason} ->
+      {:error, reason} ->
+        Logger.warning("Container engine request failed method=#{method} path=#{path} transport=#{transport_reason(reason)}")
         {:error, :container_engine_unavailable}
     end
   end
+
+  defp transport_reason(%{__struct__: type, reason: reason}) when is_atom(reason), do: "#{inspect(type)}:#{reason}"
+  defp transport_reason(%{__struct__: type}), do: inspect(type)
 end

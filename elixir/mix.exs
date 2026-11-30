@@ -37,6 +37,8 @@ defmodule SymphonyElixir.MixProject do
           SymphonyElixir.InternalPilotInventory,
           SymphonyElixir.InternalPilotProviders,
           SymphonyElixir.InternalPilotRepository,
+          # Project effects also have focused private-profile boundary tests.
+          SymphonyElixir.InternalProject,
           SymphonyElixir.InternalReviewVideo,
           SymphonyElixir.InternalPublication,
           SymphonyElixir.InternalReviewMonitor,

@@ -75,6 +75,7 @@ defmodule SymphonyElixir.OperatorAccess do
 
   defp valid_profile?(_profile), do: false
 
+  defp allowed_destination?(%{"implementation" => "project"}, "https://api.linear.app/graphql", %{"project_key" => key}), do: present?(key)
   defp allowed_destination?(nil, "https://api.linear.app/graphql", %{"project_key" => key}), do: present?(key)
   defp allowed_destination?(pilot, endpoint, _jira), do: fixture?(pilot) and loopback_graphql?(endpoint)
   defp present?(value), do: is_binary(value) and value != ""

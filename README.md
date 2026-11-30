@@ -16,6 +16,7 @@ The [Linear-to-Human-Review pilot](elixir/README.md#synthetic-linear-to-human-re
 
 The [continuous Stockroom queue](elixir/README.md#continuous-stockroom-queue) picks up synthetic API and frontend work from Linear. It can mark the selected issue In Progress before work starts, then captures API-only changes in Bruno and catalog interactions in the browser before Human Review.
 The [container fixture](elixir/README.md#isolated-internal-phase-fixture) covers workspace recovery.
+The opt-in [live repository adapter](elixir/README.md#enrolled-live-repository-pilot) adds scoped provider identities and operator-owned native checks to the same dispatcher. The real repository pilot is still being verified.
 
 [![Symphony demo video preview](.github/media/symphony-demo-poster.jpg)](https://player.vimeo.com/video/1186371009?h=5626e4b899)
 

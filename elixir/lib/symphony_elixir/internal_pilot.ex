@@ -1,10 +1,11 @@
 defmodule SymphonyElixir.InternalPilot do
   @moduledoc """
-  Opt-in synthetic Linear-to-Human-Review pilot driven by the daemon's poll loop.
+  Opt-in Linear-to-Human-Review pilots driven by the daemon's poll loop.
 
   Owns one selected issue under the orchestrator process. The host reads and
-  projects Linear state. Containers run known fixture commands with no
-  credentials, network, or tracker tools.
+  projects Linear state. Containers run enrolled commands with no credentials,
+  network, or tracker tools. Fixture effects remain the default; real repository
+  work requires an explicitly enrolled project profile.
   """
 
   require Logger
@@ -19,6 +20,7 @@ defmodule SymphonyElixir.InternalPilot do
   alias SymphonyElixir.InternalPilotInventory, as: Inventory
   alias SymphonyElixir.InternalPilotProviders, as: Providers
   alias SymphonyElixir.InternalPilotRepository, as: Repository
+  alias SymphonyElixir.InternalProject
   alias SymphonyElixir.InternalPublication
   alias SymphonyElixir.InternalReadiness
   alias SymphonyElixir.InternalReviewMonitor
@@ -38,6 +40,7 @@ defmodule SymphonyElixir.InternalPilot do
   @engineering_modes ["engineering_api", "engineering_ui", "engineering_scope"]
   @pilot_options ~w(implementation demo_runner frontend_runner queue_since in_progress_state_id inline_demos publication_runner review_runner readiness_runner ready_for_test_state_id)
   @provider_retry_delays [5_000, 15_000]
+  @project_stage_errors [:project_provider_waiting, :project_provider_unavailable, :project_adapter_unavailable]
   @retryable_provider_errors [
     :gemini_pilot_invalid_plan,
     :gemini_pilot_missing_structured_output,
@@ -96,6 +99,9 @@ defmodule SymphonyElixir.InternalPilot do
 
   @doc "Handles owner commands through the journal-owning daemon after a fresh local observation."
   @spec operator(t() | nil, String.t(), String.t(), map()) :: {:ok, map()} | {:error, atom()}
+  def operator(%__MODULE__{mode: :project}, _id, action, _params) when action in ["approve", "qa"],
+    do: {:error, :project_stops_at_human_review}
+
   def operator(%__MODULE__{recoverable: true, scope: %{issue_id: id}, run: %{phase: phase}}, id, "status", _params)
       when phase in [:understanding, :investigation, :planning, :implementation, :validation, :review, :demo],
       do: {:ok, %{phase: phase}}
@@ -147,6 +153,9 @@ defmodule SymphonyElixir.InternalPilot do
   end
 
   @spec validate(map()) :: :ok | {:error, term()}
+  def validate(%{agent: %{internal_pilot: %{"implementation" => "project"}}} = config),
+    do: InternalProject.validate(config)
+
   def validate(%{agent: %{internal_pilot: nil}}), do: :ok
 
   def validate(%{agent: %{internal_pilot: pilot}, tracker: tracker, workspace: workspace, worker: worker} = config) do
@@ -212,13 +221,13 @@ defmodule SymphonyElixir.InternalPilot do
         workspace: if(scope.issue_id, do: Path.join(root, "pilot@" <> scope.issue_id), else: root),
         image: settings["image"],
         mode: pilot_mode(settings["implementation"]),
-        recoverable: OperatorAccess.fixture?(settings),
-        engineering: settings["implementation"] in @engineering_modes,
+        recoverable: OperatorAccess.fixture?(settings) or settings["implementation"] == "project",
+        engineering: settings["implementation"] in ["project" | @engineering_modes],
         operator_profile: config.agent.operator,
         demo_runner: settings["demo_runner"],
         frontend_runner: settings["frontend_runner"],
         effects: %{
-          inline_demos: settings["inline_demos"] == true,
+          inline_demos: settings["inline_demos"] == true or settings["implementation"] == "project",
           publisher: settings["publication_runner"],
           attempted: nil,
           monitor: settings["review_runner"],
@@ -243,6 +252,9 @@ defmodule SymphonyElixir.InternalPilot do
 
       pinned(config) != pilot.config ->
         stop(pilot, :pilot_configuration_changed)
+
+      pilot.mode == :project and pilot.provider_retry != nil ->
+        poll_project_retry(pilot, supervisor)
 
       pilot.reason in [:human_review, :review_monitoring, :ready_for_test, :review_projection_unconfirmed, :review_observation_unconfirmed] ->
         pilot |> interrupt_publication_for_qa() |> maybe_publish(supervisor) |> maybe_monitor(supervisor)
@@ -278,6 +290,25 @@ defmodule SymphonyElixir.InternalPilot do
 
   def worker_result(%__MODULE__{mode: :queue, current: %__MODULE__{} = current} = queue, ref, result, config) do
     finish_queue_run(queue, worker_result(current, ref, result, config))
+  end
+
+  def worker_result(%__MODULE__{mode: :project, task: %Task{ref: ref}} = pilot, ref, {:proposal, phase, result}, config) do
+    Process.demonitor(ref, [:flush])
+    pilot = %{pilot | task: nil}
+
+    case {phase == pilot.run.phase and pinned(config) == pilot.config, result} do
+      {true, {:ok, step}} ->
+        %{pilot | proposal: step}
+
+      {true, {:error, reason}} when reason in @project_stage_errors ->
+        defer_project_stage(pilot, reason)
+
+      {true, {:error, reason}} when is_atom(reason) ->
+        stop(pilot, reason)
+
+      _stale ->
+        stop(pilot, :project_phase_unconfirmed)
+    end
   end
 
   def worker_result(%__MODULE__{mode: :scope_fixture, task: %Task{ref: ref}} = pilot, ref, {:scope_assessment, result}, config) do
@@ -321,6 +352,38 @@ defmodule SymphonyElixir.InternalPilot do
   end
 
   def worker_result(pilot, _ref, _result, _config), do: pilot
+
+  defp defer_project_stage(pilot, reason) do
+    phase = pilot.run.phase
+    count = Map.get(pilot.provider_retries, phase, 0)
+    retries = Map.put(pilot.provider_retries, phase, count + 1)
+    log(pilot, "project stage deferred phase=#{phase} reason=#{reason} attempt=#{count + 1}")
+
+    delay = Enum.at(@provider_retry_delays, count)
+    delay = if is_nil(delay) and reason != :project_adapter_unavailable, do: 60_000, else: delay
+
+    case delay do
+      nil ->
+        # No lease was acquired. Preserve the ready checkpoint for a verified
+        # restart instead of converting a transient provider error into a tombstone.
+        %{pilot | reason: :project_recovery_required, provider_retry: nil, provider_retries: retries}
+
+      delay ->
+        retry = %{due_at_ms: System.monotonic_time(:millisecond) + delay, error: reason}
+        %{pilot | reason: :project_stage_waiting, provider_retry: retry, provider_retries: retries}
+    end
+  end
+
+  defp poll_project_retry(pilot, supervisor) do
+    if System.monotonic_time(:millisecond) >= pilot.provider_retry.due_at_ms do
+      case verify_provider_retry(pilot) do
+        :ok -> observe(%{pilot | provider_retry: nil, reason: nil}, supervisor, Linear.read(pilot.scope))
+        _unconfirmed -> stop(pilot, :pilot_retry_requires_inspection)
+      end
+    else
+      pilot
+    end
+  end
 
   defp accept_scope_assessment(pilot, result, config) do
     with {:ok, assessment} <- result,
@@ -658,6 +721,21 @@ defmodule SymphonyElixir.InternalPilot do
   defp running_phase(%{prepared: nil, run: %{phase: :ready_for_test}}), do: {nil, "Checking Ready for Test gates"}
   defp running_phase(%{prepared: nil, mode: :scope_fixture}), do: {:codex, "Codex is assessing the unclear scope"}
 
+  defp running_phase(%{mode: :project, prepared: nil, run: %{phase: phase}}) do
+    providers = %{
+      understanding: :gemini,
+      investigation: :gemini,
+      planning: :gemini,
+      implementation: :codex,
+      validation: nil,
+      review: :claude,
+      demo: :gemini
+    }
+
+    provider = providers[phase]
+    {provider, "Project phase: #{phase}"}
+  end
+
   defp running_phase(%{prepared: nil, run: %{phase: phase}, mode: :api_demo}) when phase in [:demo, :human_review],
     do: {:gemini, "Gemini is producing the Bruno demos"}
 
@@ -748,6 +826,11 @@ defmodule SymphonyElixir.InternalPilot do
   defp dispatch_observed(%{run: nil} = pilot, supervisor), do: start_run(pilot, pilot.item, supervisor)
   defp dispatch_observed(pilot, supervisor), do: launch_phase(pilot, supervisor)
 
+  defp eligible?(%{mode: :project} = pilot, item) do
+    InternalProject.eligible?(pilot, item) and
+      if(pilot.source, do: source(item) == pilot.source, else: start_state?(item.issue.state))
+  end
+
   defp eligible?(pilot, item) do
     jira_description?(candidate_source_line(pilot, item), jira_url(pilot.mode)) and
       if(pilot.source, do: source(item) == pilot.source, else: start_state?(item.issue.state))
@@ -774,7 +857,7 @@ defmodule SymphonyElixir.InternalPilot do
     run_id = unique_id()
 
     with {:ok, %{revision: requirements, source_revision: source_revision}} <- requirements(pilot, item),
-         {:ok, policy} <- engineering_policy(pilot.mode),
+         {:ok, policy} <- engineering_policy(pilot),
          {_repository, policy_revision} <- EngineeringPolicy.identity(policy),
          :ok <- File.mkdir(pilot.workspace),
          :ok <- seed_workspace(pilot),
@@ -793,7 +876,7 @@ defmodule SymphonyElixir.InternalPilot do
            }),
          {:ok, checkpoint} <- InternalCheckpoint.encode(run),
          :ok <- InternalAdmission.admit(pilot.journal, scope, run_id, workspace_id, checkpoint) do
-      log(pilot, "read simulated Jira requirements key=#{jira_key(pilot.mode)}")
+      log(pilot, "admitted verified Jira requirements")
       begin_work(%{pilot | run: run, source: source(item)}, supervisor)
     else
       _error -> stop(pilot, :pilot_admission_failed)
@@ -830,8 +913,17 @@ defmodule SymphonyElixir.InternalPilot do
     end
   end
 
+  defp seed_workspace(%{mode: :project} = pilot), do: InternalProject.seed(pilot)
   defp seed_workspace(%{mode: :fixture}), do: :ok
   defp seed_workspace(%{workspace: workspace, mode: mode}), do: Repository.seed(workspace, mode)
+
+  defp launch_phase(%{mode: :project, proposal: nil} = pilot, supervisor) do
+    phase = pilot.run.phase
+    task = Task.Supervisor.async_nolink(supervisor, fn -> {:proposal, phase, InternalProject.stage(pilot)} end)
+    %{pilot | task: task, started_at: DateTime.utc_now()}
+  end
+
+  defp launch_phase(%{mode: :project} = pilot, supervisor), do: launch_worker(pilot, supervisor)
 
   defp launch_phase(%{mode: :scope_fixture, run: %{phase: :understanding} = run} = pilot, supervisor) do
     # A durable hold records the attempt before calling the model. An interrupted
@@ -886,14 +978,17 @@ defmodule SymphonyElixir.InternalPilot do
     end
   end
 
-  defp launch_phase(pilot, supervisor) do
+  defp launch_phase(pilot, supervisor), do: launch_worker(pilot, supervisor)
+
+  defp launch_worker(pilot, supervisor) do
     routing = routing(pilot)
 
     case InternalDispatch.prepare(pilot.worker, pilot.journal, pilot.run, pilot.boot_id, pilot.workspace, routing) do
       {:ok, run, prepared} ->
         worker = pilot.worker
         lease = prepared.lease
-        task = Task.Supervisor.async_nolink(supervisor, fn -> Worker.run(worker, lease, 15_000) end)
+        timeout = if pilot.mode == :project, do: 1_800_000, else: 15_000
+        task = Task.Supervisor.async_nolink(supervisor, fn -> Worker.run(worker, lease, timeout) end)
         provider = if pilot.engineering, do: :local, else: prepared.decision.target.provider
         log(pilot, "started phase=#{prepared.attempt.phase} provider=#{provider}")
         %{pilot | run: run, prepared: prepared, task: task, started_at: DateTime.utc_now()}
@@ -949,6 +1044,7 @@ defmodule SymphonyElixir.InternalPilot do
 
   defp settle_observed(pilot, observed, config) do
     with true <- pinned(config) == pilot.config,
+         :ok <- capture_native_output(pilot),
          {:ok, item} <- Linear.read(pilot.scope),
          true <- eligible?(pilot, item),
          true <- source_still_bound?(pilot, item),
@@ -959,6 +1055,14 @@ defmodule SymphonyElixir.InternalPilot do
       _error -> stop(pilot, :pilot_worker_settlement_blocked)
     end
   end
+
+  defp capture_native_output(%{mode: :project, run: %{phase: :validation}, prepared: prepared} = pilot) do
+    with {:ok, logs} <- Worker.stderr(pilot.worker, prepared.lease), do: InternalProject.capture(pilot, logs)
+  end
+
+  defp capture_native_output(_pilot), do: :ok
+
+  defp advance(%{mode: :project} = pilot, :dispatch), do: %{pilot | proposal: nil}
 
   defp advance(%{engineering: true, run: run} = pilot, :dispatch) do
     case restore_handoffs(pilot, run) do
@@ -983,7 +1087,7 @@ defmodule SymphonyElixir.InternalPilot do
          revision = pilot.run.artifact.revision,
          intent = InternalReviewVideo.encode(pilot.scope, item, pilot.mode, revision, description),
          {:ok, _decoded} <- InternalReviewVideo.decode(intent),
-         :ok <- InternalAdmission.stage_review(pilot.journal, scope, {pilot.run.run_id, pilot.run.generation}, intent) do
+         :ok <- stage_inline_intent(pilot, scope, intent) do
       publish_inline_review(%{pilot | item: item})
     else
       _unconfirmed -> %{pilot | reason: :pilot_review_source_changed}
@@ -1013,6 +1117,24 @@ defmodule SymphonyElixir.InternalPilot do
     end
   end
 
+  defp stage_inline_intent(%{recoverable: true} = pilot, scope, intent) do
+    with {:ok, checkpoint} <- InternalCheckpoint.encode(pilot.run),
+         {:ok, decoded} <- Jason.decode(intent) do
+      envelope = Jason.encode!(Map.put(decoded, "workflow_checkpoint", checkpoint))
+
+      InternalAdmission.stage_checkpoint_review(
+        pilot.journal,
+        scope,
+        {pilot.run.run_id, pilot.run.generation},
+        checkpoint,
+        envelope
+      )
+    end
+  end
+
+  defp stage_inline_intent(pilot, scope, intent),
+    do: InternalAdmission.stage_review(pilot.journal, scope, {pilot.run.run_id, pilot.run.generation}, intent)
+
   defp publish_inline_review(pilot) do
     scope = journal_scope(pilot)
 
@@ -1032,7 +1154,7 @@ defmodule SymphonyElixir.InternalPilot do
 
   defp inline_candidate_current?(pilot, workspace_id, revision) do
     with {:ok, ^workspace_id} <- Worker.workspace_id(pilot.worker, pilot.workspace),
-         {:ok, %{revision: ^revision}} <- Repository.artifact(pilot.workspace, pilot.mode) do
+         {:ok, %{revision: ^revision}} <- observe_candidate(pilot) do
       true
     else
       _changed -> false
@@ -1375,6 +1497,13 @@ defmodule SymphonyElixir.InternalPilot do
     end
   end
 
+  defp verify_engineering_projection(%{mode: :project} = pilot, run) do
+    with body when is_binary(body) <- pilot.item.issue.description,
+         {:ok, expected} <- review_description(%{pilot | run: run}, pilot.item) do
+      if InternalReviewVideo.same_description?(body, expected), do: :ok, else: :error
+    end
+  end
+
   defp verify_engineering_projection(%{engineering: true} = pilot, run) do
     body = pilot.item.issue.description
 
@@ -1389,6 +1518,8 @@ defmodule SymphonyElixir.InternalPilot do
   end
 
   defp verify_engineering_projection(_pilot, _run), do: :ok
+
+  defp review_description(%{mode: :project} = pilot, item), do: InternalProject.description(pilot, item)
 
   defp review_description(%{mode: :fixture}, _item), do: {:ok, nil}
 
@@ -1417,6 +1548,8 @@ defmodule SymphonyElixir.InternalPilot do
   defp demos_observed?(:api_demo, body), do: Inventory.demos_observed?(body)
   defp demos_observed?(mode, body) when mode in [:ui_filter, :ui_sort], do: SymphonyElixir.InternalPilotFrontend.demo_observed?(body)
   defp demos_observed?(_mode, _body), do: true
+
+  defp verify(%{mode: :project} = pilot), do: InternalProject.verify(pilot)
 
   defp verify(%{engineering: true} = pilot), do: verify_engineering(pilot)
 
@@ -1543,7 +1676,7 @@ defmodule SymphonyElixir.InternalPilot do
   defp checkpoint_observation(pilot, item) do
     with {:ok, workspace_id} <- Worker.workspace_id(pilot.worker, pilot.workspace),
          {:ok, %{revision: requirements, source_revision: source_revision}} <- requirements(pilot, item),
-         {:ok, policy} <- engineering_policy(pilot.mode),
+         {:ok, policy} <- engineering_policy(pilot),
          {_repository, policy_revision} <- EngineeringPolicy.identity(policy),
          {:ok, artifact} <- observe_candidate(pilot) do
       {:ok,
@@ -1557,6 +1690,8 @@ defmodule SymphonyElixir.InternalPilot do
        }}
     end
   end
+
+  defp observe_candidate(%{mode: :project} = pilot), do: InternalProject.observe(pilot)
 
   defp observe_candidate(%{engineering: true} = pilot),
     do: Repository.observe_candidate(pilot.workspace, pilot.mode, fixture_repository(pilot.mode))
@@ -1591,6 +1726,8 @@ defmodule SymphonyElixir.InternalPilot do
   defp owner_id(%{engineering: true, operator_profile: profile}), do: profile["viewer_id"]
   defp owner_id(%{recoverable: true}), do: "fixture-owner"
   defp owner_id(_pilot), do: nil
+
+  defp requirements(%{mode: :project} = pilot, item), do: InternalProject.requirements(pilot, item)
 
   defp requirements(%{engineering: true, operator_profile: profile} = pilot, item) do
     link = jira_url(pilot.mode)
@@ -1666,6 +1803,8 @@ defmodule SymphonyElixir.InternalPilot do
   defp evidence(pilot, run, kind, ref),
     do: Evidence.fetch(pilot.journal.root, run, kind, ref)
 
+  defp restore_handoffs(%{mode: :project} = pilot, run), do: InternalProject.restore(pilot, run)
+
   defp restore_handoffs(%{engineering: true} = pilot, run) do
     with {:ok, handoffs} <- Evidence.handoffs(pilot.journal.root, run), do: {:ok, struct!(pilot, handoffs)}
   end
@@ -1697,6 +1836,8 @@ defmodule SymphonyElixir.InternalPilot do
 
     {:validation, run.requirements_revision, revision, %{criterion => check_ref}, receipt}
   end
+
+  defp routing(%{mode: :project} = pilot), do: InternalProject.routing(pilot)
 
   defp routing(pilot) do
     {provider, capability, command} = phase_command(pilot)
@@ -1802,6 +1943,7 @@ defmodule SymphonyElixir.InternalPilot do
     do: String.trim(body) in [url, "<#{url}>", "[#{url}](#{url})", "[#{url}](<#{url}>)"]
 
   defp jira_description?(_body, _url), do: false
+  defp pilot_mode("project"), do: :project
   defp pilot_mode("codex"), do: :codex
   defp pilot_mode("multi_agent"), do: :multi_agent
   defp pilot_mode("api_demo"), do: :api_demo
@@ -1823,7 +1965,10 @@ defmodule SymphonyElixir.InternalPilot do
   defp criterion(mode) when mode in [:ui_filter, :ui_sort], do: "inventory-catalog-interaction"
   defp criterion(_repository_mode), do: "version-label-normalization"
 
-  defp engineering_policy(mode) do
+  defp engineering_policy(%{mode: :project} = pilot), do: InternalProject.policy(pilot)
+  defp engineering_policy(%{mode: mode}), do: fixture_engineering_policy(mode)
+
+  defp fixture_engineering_policy(mode) do
     repository = fixture_repository(mode)
 
     rule = %{

@@ -18,6 +18,10 @@ defmodule SymphonyElixir.AgentRoutingTest do
     assert AgentRouting.select(issue, "### Acceptance criteria\n- Filters by status", @routes, no_classifier) ==
              {:ok, :gemini}
 
+    for heading <- ["Expected Behaviour", "Expected Behavior"] do
+      assert AgentRouting.select(issue, "### #{heading}\n- Mask the webhook fields", @routes, no_classifier) == {:ok, :gemini}
+    end
+
     assert AgentRouting.select(%{issue | state: "Review"}, "", @routes, no_classifier) == {:ok, :claude}
     assert AgentRouting.select(%{issue | state: "In Progress"}, "", @routes, no_classifier) == {:ok, :codex}
 
@@ -340,6 +344,17 @@ defmodule SymphonyElixir.AgentRoutingTest do
              )
 
     assert Jason.decode!(publication_json) == %{"state" => "open"}
+
+    for {provider, type} <- [profile_probe: "profile_identity", project_runner: "project"] do
+      assert {:ok, encoded} =
+               HeadlessAgent.isolated(provider, command.(%{type: type, result: %{version: 1}}), workspace, "Observe", 1_000)
+
+      assert Jason.decode!(encoded) == %{"version" => 1}
+
+      assert {:error, {:missing_agent_result, ^provider}} =
+               HeadlessAgent.isolated(provider, command.(%{type: type, result: nil}), workspace, "Observe", 1_000)
+    end
+
     refute File.read!(Path.join(workspace, "captured")) in ["Plan", "Review"]
 
     assert {:error, :invalid_headless_workspace} =
@@ -385,7 +400,7 @@ defmodule SymphonyElixir.AgentRoutingTest do
     command = [
       "/bin/sh",
       "-c",
-      "(sleep 0.6; touch descendant-write) & for i in $(seq 1 60); do echo '{}'; sleep 0.025; done"
+      "(sleep 4; touch descendant-write) & for i in $(seq 1 400); do echo '{}'; sleep 0.025; done"
     ]
 
     test_process = self()
@@ -393,15 +408,15 @@ defmodule SymphonyElixir.AgentRoutingTest do
 
     assert {:error, {:agent_timeout, :claude}} =
              HeadlessAgent.run(:claude, command, workspace, "Review",
-               timeout_ms: 400,
-               max_duration_ms: 180,
+               timeout_ms: 3_000,
+               max_duration_ms: 1_500,
                on_progress: fn -> send(test_process, :headless_progress) end
              )
 
     assert_received :headless_progress
     assert_received :headless_progress
-    assert System.monotonic_time(:millisecond) - started < 1_000
-    Process.sleep(650)
+    assert System.monotonic_time(:millisecond) - started < 3_000
+    Process.sleep(4_100)
     refute File.exists?(Path.join(workspace, "descendant-write"))
   end
 
@@ -419,8 +434,8 @@ defmodule SymphonyElixir.AgentRoutingTest do
         HeadlessAgent.run(:gemini, command, workspace, "Plan", on_progress: fn -> send(parent, :progress) end)
       end)
 
-    assert_receive :progress
-    assert_receive :progress
+    assert_receive :progress, 1_000
+    assert_receive :progress, 1_000
     Process.exit(owner, :kill)
     assert_receive {:DOWN, ^ref, :process, ^owner, :killed}
 

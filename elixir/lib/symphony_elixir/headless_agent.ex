@@ -143,6 +143,11 @@ defmodule SymphonyElixir.HeadlessAgent do
   defp parse_result(:demo_runner, {:ok, %{"type" => "demo", "result" => result}}, _previous)
        when is_map(result), do: {:ok, Jason.encode!(result)}
 
+  defp parse_result(provider, {:ok, %{"type" => type, "result" => result}}, _previous)
+       when (provider == :profile_probe and type == "profile_identity") or (provider == :project_runner and type == "project") do
+    if is_map(result), do: {:ok, Jason.encode!(result)}, else: nil
+  end
+
   defp parse_result(:publication_runner, {:ok, %{"type" => "publication", "result" => result}}, _previous)
        when is_map(result), do: {:ok, Jason.encode!(result)}
 

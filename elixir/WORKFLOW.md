@@ -32,7 +32,10 @@ agent:
   # Disable tracker_tools_enabled when a trusted hook owns tracker writes.
   max_concurrent_agents: 10
   max_turns: 20
-  # Configure internal_pilot in a separate workflow for a single synthetic issue.
+  # Configure internal_pilot in a separate workflow for one explicitly selected issue.
+  # Use implementation: project and a private, content-pinned project_profile for an enrolled live repository.
+  # The live profile uses real Jira intake, fresh authorized identities, native checks and a native demo executor.
+  # It stops at Human Review; publication/review/readiness runners are disabled in this selected pilot.
   # The opt-in operator profile uses a private key and a loopback server. See the Elixir README.
   # Use recoverable_fixture with a loopback tracker to exercise checkpoints and native validation.
   # Use engineering_api or engineering_ui with a loopback operator profile to recover multi-agent handoffs.

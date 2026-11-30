@@ -202,6 +202,24 @@ defmodule SymphonyElixir.InternalAdmission do
     end
   end
 
+  @doc "Stages an inline projection while retaining the exact recoverable checkpoint."
+  @spec stage_checkpoint_review(t(), scope(), binding(), String.t(), String.t()) :: :ok | {:error, term()}
+  def stage_checkpoint_review(journal, scope, {run_id, generation}, previous, intent) do
+    with true <- checkpoint?(intent),
+         {:ok, %{"kind" => "linear-inline-review-v1", "workflow_checkpoint" => ^previous}} <- Jason.decode(intent) do
+      update(journal, scope, fn
+        %{run_id: ^run_id, generation: ^generation, status: :review_pending, lease: nil, checkpoint: current} = record
+        when current in [previous, intent] ->
+          {:ok, %{record | checkpoint: intent}}
+
+        _stale ->
+          {:error, :stale_checkpoint}
+      end)
+    else
+      _invalid -> {:error, :invalid_checkpoint}
+    end
+  end
+
   @doc "Records a host observation of Human Review for the matching projected milestone."
   @spec confirm_review(t(), scope(), binding()) :: :ok | {:error, term()}
   def confirm_review(journal, scope, {run_id, generation}) do

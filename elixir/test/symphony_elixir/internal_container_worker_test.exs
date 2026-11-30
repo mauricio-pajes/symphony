@@ -6,6 +6,8 @@ defmodule SymphonyElixir.InternalContainerWorkerTest do
   alias SymphonyElixir.EngineeringPolicy
   alias SymphonyElixir.{InternalAdmission, InternalContainerWorker, InternalDispatch, InternalWorkflow}
 
+  @moduletag timeout: 180_000
+
   @scope {"fixture", "issue-1"}
   @boot "boot-a"
   @writer "while true; do printf tick >> ticks; sleep 0.1; done"
@@ -145,6 +147,34 @@ defmodule SymphonyElixir.InternalContainerWorkerTest do
     assert {:ok, %{status: :parked, lease: nil}} = InternalAdmission.lookup(journal, @scope)
   end
 
+  test "keeps Git metadata read-only while the implementation tree is writable", fixture do
+    %{workspace: workspace, worker: worker, image: image} = fixture
+    File.mkdir!(Path.join(workspace, ".git"))
+    File.write!(Path.join(workspace, ".git/config"), "trusted")
+    {:ok, journal} = InternalAdmission.initialize(fixture.state, fixture.workspace_root, @boot)
+    {:ok, identity} = InternalContainerWorker.workspace_id(worker, workspace)
+    :ok = InternalAdmission.admit(journal, @scope, "protected", identity)
+    attempt = %{id: {"protected", @boot, 1}, project_id: "fixture", issue_id: "issue-1", phase: :implementation, write_mode: :workspace_write}
+    script = "printf candidate > source; if echo changed > .git/config; then exit 99; fi; " <> success() <> "; echo after-result >&2"
+    command = %{image: image, argv: ["/bin/sh", "-ec", script], protect_git: true}
+    assert {:ok, lease} = InternalContainerWorker.prepare(worker, journal, attempt, workspace, command)
+    assert {:ok, result} = InternalContainerWorker.run(worker, lease, 5000)
+    assert {:ok, stderr} = InternalContainerWorker.stderr(worker, lease)
+    assert {:ok, %{status: :succeeded}} = InternalContainerWorker.outcome(lease, result), stderr
+    assert stderr =~ "Read-only"
+    assert File.read!(Path.join(workspace, "source")) == "candidate"
+    assert File.read!(Path.join(workspace, ".git/config")) == "trusted"
+    {id, process} = InternalContainerWorker.binding(lease)
+    assert {:ok, proof} = InternalContainerWorker.drain(worker, id, process)
+    assert :ok = InternalAdmission.finish(journal, @scope, id, proof, :parked)
+    File.rm_rf!(Path.join(workspace, ".git"))
+    File.ln_s!("/tmp", Path.join(workspace, ".git"))
+    :ok = InternalAdmission.resume(journal, @scope, {"protected", 1})
+    attempt = %{attempt | id: {"protected", @boot, 2}}
+    prepared = InternalContainerWorker.prepare(worker, journal, attempt, workspace, command)
+    assert {:error, :invalid_protected_git} = prepared
+  end
+
   test "parks when the terminal stdout record exceeds the protocol limit", fixture do
     {:ok, journal} = InternalAdmission.initialize(fixture.state, fixture.workspace_root, @boot)
     {:ok, workspace_id} = InternalContainerWorker.workspace_id(fixture.worker, fixture.workspace)
@@ -183,7 +213,7 @@ defmodule SymphonyElixir.InternalContainerWorkerTest do
     {port, os_pid} = external_worker(fixture, build)
 
     try do
-      assert_receive {^port, {:data, {:eol, "fixture worker timed out"}}}, 10_000
+      assert_receive {^port, {:data, {:eol, "fixture worker timed out"}}}, 60_000
       assert File.stat!(Path.join(workspace, "ticks")).size > 0
       assert {"", 0} = System.cmd("/bin/kill", ["-KILL", Integer.to_string(os_pid)])
       assert_receive {^port, {:exit_status, 137}}, 3000

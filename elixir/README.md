@@ -1070,3 +1070,72 @@ you.
 ## License
 
 This project is licensed under the [Apache License 2.0](../LICENSE).
+
+
+### Enrolled live repository pilot
+
+The project helpers require Python 3.9+, Git and the enrolled provider CLIs.
+Native Hoppscotch recording currently targets macOS with Accessibility and Screen
+Recording access, Xcode command-line tools and ffmpeg/ffprobe. The Python protocol
+checks run without those applications via `make project-checks`.
+
+`agent.internal_pilot.implementation: project` reuses the existing scheduler,
+reducer, container leases, checkpoints and tracker projector for one explicitly
+selected real issue. It is opt-in. The default upstream App Server path is
+unchanged. The real repository pilot is still being verified; do not treat the
+fixture results as evidence for a live repository.
+
+Configure a dedicated loopback daemon and a private `project_profile` JSON file
+outside all workspaces. Keep its parent directory at 0700 and the regular,
+single-link file at 0600. The profile enrolls the exact repository, base commit,
+source URL, criteria, instructions, native-check registry and demo executor. Its
+`pinned_files` map binds every referenced executable, policy, enrollment, context
+and instruction file by SHA-256. Editing an enrolled input invalidates the policy
+and requires explicit reconciliation; tickets cannot select executable paths.
+
+The profile's `runner` wraps `support/project_repository.py` with its absolute
+profile path. The trusted host runner clones an independent candidate, snapshots
+only enrolled paths, runs provider processes in scratch directories and proposes
+a bounded text patch. The implementation container has no network or credentials;
+its Git metadata is read-only. The host commits only after draining and comparing
+the exact proposed bytes. Validation uses the existing native-check registry and
+scratch lease; review receives the full diff and actual validation output.
+
+The private `enrollment` registry has version 1, an absolute `probe` executable,
+provider-to-profile `bindings`, and `profiles` with `id`, `provider`, hashed
+`account_key`, scoped access and model options. Each option declares `model`,
+`effort` and named capabilities. Scope includes `project`, `repositories`,
+`data_class`, `workspace_policy` and `access`. `support/provider_identity.py`
+probes the existing authenticated CLI without ticket data. An unrecognized login,
+expired observation or scope mismatch blocks execution; unknown quota stays
+unknown. This does not implement automatic account rotation.
+
+Complete each provider's normal sign-in and onboarding first. Antigravity's
+data-free interactive status probe runs from the already trusted installation
+workspace containing `provider_identity.py`, with a private temporary status hook. It
+does not accept trust or legal prompts and never persists workspace permissions.
+
+Rules assign understanding/investigation/planning to Gemini, implementation to
+Codex and independent review to Claude Code. Expected Behavior/Behaviour counts
+as an explicit criterion section. Only unclear intake consults Codex for scope,
+once per requirements revision across restarts. An incomplete consultation claim
+or unresolved product decision waits for operator recovery. Pre-lease availability
+waits use capped backoff. Adapter errors retry twice and preserve a ready checkpoint
+for a verified restart; an unconfirmed or dirty lease is held for inspection.
+
+A native demo executor receives only the reviewed candidate and a bounded plan
+ordering operator-approved scenarios. It starts the local environment, records
+the actual client with cursor, verifies media, uploads the private video through
+the existing Linear client, and reads back the exact attachment. Human Review
+requires the same candidate, verified request links and native video asset. The
+inline review intent preserves the reducer checkpoint during crash recovery.
+
+Use the existing operator intake with a non-active Backlog state to register the
+Jira link and private context. Then configure the selected issue UUID, real
+`jira_intake` (identical in agent and pilot settings), `in_progress_state_id`,
+`human_review_state_id`, immutable worker `image`, Docker socket and private state
+folder. Put the enrolled issue in Todo. Never include Human Review in active or
+terminal states. Publication and review runners are disabled for this pilot;
+company publication still requires a separately approved package.
+
+See [ADR 0014](../docs/adr-0014-live-repository-effects.md).

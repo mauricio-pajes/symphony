@@ -5,7 +5,7 @@ defmodule SymphonyElixir.InternalReviewVideo do
 
   @video ~r/^!?\[(?<label>[^\]\n]+)\]\(<?(?<url>https:\/\/uploads\.linear\.app\/[-\/A-Za-z0-9_]+(?:\.mp4)?)>?\)$/m
   @kind "linear-inline-review-v1"
-  @modes %{"api_demo" => :api_demo, "ui_filter" => :ui_filter, "ui_sort" => :ui_sort}
+  @modes %{"project" => :project, "api_demo" => :api_demo, "ui_filter" => :ui_filter, "ui_sort" => :ui_sort}
 
   @spec embed(String.t()) :: String.t()
   def embed(markdown) do

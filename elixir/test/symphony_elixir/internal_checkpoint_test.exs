@@ -18,6 +18,39 @@ defmodule SymphonyElixir.InternalCheckpointTest do
   @outcome %{version: 1, status: :succeeded}
 
   @tag :tmp_dir
+  test "preserves the recoverable run when staging an inline demo across restart", %{tmp_dir: tmp_dir} do
+    {state, workspace, journal} = journal(tmp_dir)
+    {:ok, run} = InternalWorkflow.new(@identity)
+    {:ok, encoded} = InternalCheckpoint.encode(run)
+    :ok = InternalAdmission.admit(journal, @scope, "run", "workspace", encoded)
+    run = Enum.reduce(review_steps(), run, &commit(journal, &2, &1))
+    {:ok, checkpoint} = InternalCheckpoint.encode(run)
+    intent = Jason.encode!(%{kind: "linear-inline-review-v1", workflow_checkpoint: checkpoint})
+
+    assert {:error, :stale_checkpoint} = InternalAdmission.stage_review(journal, @scope, {"run", 7}, intent)
+    assert :ok = InternalAdmission.stage_checkpoint_review(journal, @scope, {"run", 7}, checkpoint, intent)
+    assert :ok = InternalAdmission.stage_checkpoint_review(journal, @scope, {"run", 7}, checkpoint, intent)
+
+    assert {:error, :stale_checkpoint} =
+             InternalAdmission.stage_checkpoint_review(journal, @scope, {"other-run", 7}, checkpoint, intent)
+
+    assert {:error, :invalid_checkpoint} =
+             InternalAdmission.stage_checkpoint_review(journal, @scope, {"run", 7}, "different", intent)
+
+    {:ok, restarted} = InternalAdmission.open(state, workspace, "inline-boot")
+    {:ok, record} = InternalAdmission.lookup(restarted, @scope)
+    assert {:ok, ^run} = InternalCheckpoint.restore(record, observation(@artifact))
+    empty = %{record | checkpoint: "{}"}
+    assert {:error, :checkpoint_unconfirmed} = InternalCheckpoint.restore(empty, observation(@artifact))
+    nested = Jason.encode!(%{kind: "linear-inline-review-v1", workflow_checkpoint: intent})
+    recursive = %{record | checkpoint: nested}
+    assert {:error, :checkpoint_unconfirmed} = InternalCheckpoint.restore(recursive, observation(@artifact))
+    assert :ok = InternalAdmission.confirm_review(restarted, @scope, {"run", 7})
+    {:ok, record} = InternalAdmission.lookup(restarted, @scope)
+    assert {:ok, ^run} = InternalCheckpoint.restore(record, observation(@artifact))
+  end
+
+  @tag :tmp_dir
   test "recovers staged readiness and an immutable QA report before reopening", %{tmp_dir: tmp_dir} do
     {state, workspace, journal} = journal(tmp_dir)
     {:ok, run} = InternalWorkflow.new(@identity)

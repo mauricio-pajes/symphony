@@ -46,6 +46,14 @@ defmodule SymphonyElixir.OperatorAccessTest do
       server: %{host: "127.0.0.1"}
     }
 
+    assert :ok = OperatorAccess.validate(put_in(real.agent.internal_pilot, %{"implementation" => "project"}))
+
+    assert {:error, :invalid_operator_profile} =
+             real
+             |> put_in([:agent, :internal_pilot], %{"implementation" => "project"})
+             |> put_in([:agent, :jira_intake], %{"project_key" => ""})
+             |> OperatorAccess.validate()
+
     assert :ok = OperatorAccess.validate(real)
     assert :ok = OperatorAccess.validate(put_in(real.agent.operator, nil))
     assert {:error, :invalid_operator_profile} = OperatorAccess.validate(put_in(real.agent.operator, false))

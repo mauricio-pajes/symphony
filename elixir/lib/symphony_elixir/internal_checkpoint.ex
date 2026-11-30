@@ -84,6 +84,15 @@ defmodule SymphonyElixir.InternalCheckpoint do
   defp apply_event(run, {:review_feedback, feedback}), do: InternalWorkflow.stage_review_feedback(run, feedback)
   defp apply_event(run, {:resume_review_feedback, id}), do: InternalWorkflow.resume_review_feedback(run, id)
 
+  defp decode("{" <> _rest = envelope) do
+    with {:ok, %{"kind" => "linear-inline-review-v1", "workflow_checkpoint" => checkpoint}} <- Jason.decode(envelope),
+         true <- is_binary(checkpoint) and not String.starts_with?(checkpoint, "{") do
+      decode(checkpoint)
+    else
+      _invalid -> :error
+    end
+  end
+
   defp decode(checkpoint) do
     Code.ensure_loaded!(InternalWorkflow)
     Code.ensure_loaded!(EngineeringPolicy)
