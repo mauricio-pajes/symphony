@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -129,6 +131,25 @@ func TestManagedDaemonProcessDiscovery(t *testing.T) {
 		if _, _, ok := daemonProcess(candidate); ok {
 			t.Errorf("accepted unrelated or invalid process %q", candidate)
 		}
+	}
+}
+
+func TestDaemonWithoutPortFlagUsesObservedListenerAndWorkflowLabel(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "console-project"), []byte("Engineering\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	command := "/tmp/symphony -B -- " + daemonAcknowledgement + " " + filepath.Join(root, "WORKFLOW.md")
+	executable, port, ok := daemonProcess(command)
+	if !ok || port != 0 {
+		t.Fatalf("configured daemon rejected: %q %d", executable, port)
+	}
+	listeners := daemonListeners("p14\nf10\nn127.0.0.1:4851\nf11\nn192.0.2.1:9090\np15\nf12\nn*:4000\n")
+	if len(listeners["14"]) != 1 || !listeners["14"][4851] || !listeners["15"][4000] {
+		t.Fatalf("unexpected local listeners: %v", listeners)
+	}
+	if name := projectName(executable, daemonWorkflowDir(command), 4851); name != "Engineering" {
+		t.Fatalf("project name = %q", name)
 	}
 }
 

@@ -50,22 +50,24 @@ type model struct {
 	palette palette
 	assets  artwork
 
-	width       int
-	height      int
-	page        page
-	inspect     bool
-	filtering   bool
-	filter      textinput.Model
-	scroll      int
-	showHelp    bool
-	selected    string
-	tickets     []ticket
-	detail      ticketDetail
-	detailErr   error
-	snapshot    snapshot
-	lastSuccess time.Time
-	lastErr     error
-	pollDelay   time.Duration
+	width        int
+	height       int
+	page         page
+	inspect      bool
+	filtering    bool
+	filter       textinput.Model
+	scroll       int
+	showHelp     bool
+	selected     string
+	projectFocus string
+	collapsed    map[string]bool
+	tickets      []ticket
+	detail       ticketDetail
+	detailErr    error
+	snapshot     snapshot
+	lastSuccess  time.Time
+	lastErr      error
+	pollDelay    time.Duration
 
 	motions      map[string]spriteMotion
 	spriteAt     time.Time
@@ -331,18 +333,28 @@ func (m model) handleKey(msg tea.KeyPressMsg) (model, tea.Cmd) {
 		m.filtering = true
 		return m, m.filter.Focus()
 	case "tab":
-		if m.page == queuePage && m.selected != "" {
+		if m.page == queuePage && (m.selected != "" || m.projectFocus != "") {
 			m.inspect = !m.inspect
 		} else {
 			m.setPage((m.page + 1) % 3)
 		}
-	case "enter", "right":
-		if m.page == queuePage && m.selected != "" {
-			m.inspect = true
+	case "enter":
+		if m.page == queuePage {
+			if m.projectFocus != "" {
+				if m.filterQuery() == "" && !m.toggleProject() {
+					m.inspect = true
+				}
+			} else {
+				m.queueRight()
+			}
+		}
+	case "right":
+		if m.page == queuePage {
+			m.queueRight()
 		}
 	case "left":
 		if m.page == queuePage {
-			m.inspect = false
+			m.queueLeft()
 		}
 	case "up", "k":
 		if m.page == queuePage && !m.inspect {
@@ -399,13 +411,18 @@ func (m *model) click(mouse tea.Mouse) {
 	if !m.inBody(mouse) || !m.overQueue(mouse.X) {
 		return
 	}
-	rows := m.visibleQueueRows(m.filtered())
+	rows := m.visibleQueueRows(m.queueEntries())
 	index := mouse.Y - m.bodyTop() - 1
 	if index >= 0 && index < len(rows) {
 		m.filtering = false
 		m.filter.Blur()
-		m.selectTicket(rows[index].key())
-		m.inspect = m.width < 100
+		row := rows[index]
+		m.selectEntry(row)
+		if row.project != nil {
+			m.inspect = !m.toggleProject() && m.width < 100
+		} else {
+			m.inspect = m.width < 100
+		}
 	}
 }
 
@@ -429,40 +446,47 @@ func (m *model) wheel(mouse tea.Mouse) {
 }
 
 func (m *model) move(offset int) {
-	rows := m.filtered()
-	current := slices.IndexFunc(rows, func(t ticket) bool { return t.key() == m.selected })
+	rows := m.queueEntries()
+	current := slices.IndexFunc(rows, m.entrySelected)
 	if current >= 0 {
-		m.selectTicket(rows[max(0, min(len(rows)-1, current+offset))].key())
+		m.selectEntry(rows[max(0, min(len(rows)-1, current+offset))])
 	}
 }
 
 func (m *model) keepSelection() {
-	rows := m.filtered()
-	if slices.ContainsFunc(rows, func(t ticket) bool { return t.key() == m.selected }) {
+	rows := m.queueEntries()
+	if slices.ContainsFunc(rows, m.entrySelected) {
 		return
 	}
-	first := ""
-	if len(rows) > 0 {
-		first = rows[0].key()
+	if first := slices.IndexFunc(rows, func(row queueEntry) bool { return row.project == nil }); first >= 0 {
+		m.selectEntry(rows[first])
+	} else if len(rows) > 0 {
+		m.selectEntry(rows[0])
+	} else {
+		m.selectTicket("")
 	}
-	m.selectTicket(first)
 }
 
 func (m *model) selectTicket(id string) {
-	if id != m.selected {
+	if id != m.selected || m.projectFocus != "" {
 		m.selected, m.detail, m.detailErr = id, ticketDetail{}, nil
+		m.projectFocus = ""
 		m.scroll = 0
 	}
 }
 
+func (m model) filterQuery() string {
+	return strings.ToLower(strings.TrimSpace(m.filter.Value()))
+}
+
 func (m model) filtered() []ticket {
-	query := strings.ToLower(strings.TrimSpace(m.filter.Value()))
+	query := m.filterQuery()
 	if query == "" {
 		return m.tickets
 	}
 	var result []ticket
 	for _, t := range m.tickets {
-		search := strings.Join([]string{t.ID, t.Project, t.Title, t.State, t.Status, providerName(t.Provider)}, " ")
+		search := strings.Join([]string{t.ID, t.Project, t.Title, t.State, t.Status, providerName(t.Provider), t.LastMessage}, " ")
 		if strings.Contains(strings.ToLower(search), query) {
 			result = append(result, t)
 		}

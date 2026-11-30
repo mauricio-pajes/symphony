@@ -37,6 +37,7 @@ type ticket struct {
 	Blocked     time.Time   `json:"blocked_at"`
 	Due         time.Time   `json:"due_at"`
 	LastEvent   string      `json:"last_event"`
+	LastMessage string      `json:"last_message"`
 	LastEventAt time.Time   `json:"last_event_at"`
 	Reason      string      `json:"error"`
 	Tokens      *tokenUsage `json:"tokens"`

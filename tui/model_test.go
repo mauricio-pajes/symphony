@@ -189,6 +189,51 @@ func TestMouseNavigationUsesVisibleTabsAndQueueRows(t *testing.T) {
 	}
 }
 
+func TestProjectTreeExpandsFiltersAndKeepsTicketIdentity(t *testing.T) {
+	m := newModel(context.Background(), nil, options{monochrome: true})
+	m.width, m.height = 120, 26
+	state := snapshot{
+		Projects: []projectHealth{{Name: "Workshop"}, {Name: "Engineering"}, {Name: "Lab", Err: errors.New("connection refused")}},
+		Running:  []ticket{{ID: "ENG-1", Project: "Workshop", State: "In Progress"}},
+		Blocked:  []ticket{{ID: "ENG-1", Project: "Engineering", LastMessage: "Implementation", Reason: "Waiting for an account"}},
+	}
+	poll := func() { m.receivePoll(pollResult{receivedAt: time.Now(), snapshot: state}) }
+	poll()
+	if m.selected != "Engineering\x00ENG-1" {
+		t.Fatalf("selected %q", m.selected)
+	}
+	view := m.render()
+	for _, label := range []string{"Engineering", "Workshop", "Lab", "Offline", "Waiting for an account", "Activity  Implementation"} {
+		if !strings.Contains(view, label) {
+			t.Fatalf("project tree omitted %q", label)
+		}
+	}
+	m.click(tea.Mouse{X: 3, Y: m.bodyTop() + 1, Button: tea.MouseLeft})
+	poll()
+	if m.projectFocus != "Engineering" || m.selected != "" || m.projectOpen("Engineering") || len(m.queueEntries()) != 4 {
+		t.Fatal("collapsing a project did not preserve its focus across a poll")
+	}
+	m.filter.SetValue("implementation")
+	m.keepSelection()
+	if rows := m.queueEntries(); len(rows) != 2 || rows[1].ticket.key() != "Engineering\x00ENG-1" {
+		t.Fatal("filter did not reveal the matching ticket inside the collapsed project")
+	}
+	m.filter.Reset()
+	m.keepSelection()
+	if m.projectOpen("Engineering") {
+		t.Fatal("filter altered the saved expansion state")
+	}
+	m.queueRight()
+	m.queueRight()
+	if m.selected != "Engineering\x00ENG-1" {
+		t.Fatal("Right should expand a project and then select its first child")
+	}
+	m.queueLeft()
+	if m.projectFocus != "Engineering" {
+		t.Fatal("Left should return from the child to the project")
+	}
+}
+
 func TestTerminalSafeStringsAndResponsiveViews(t *testing.T) {
 	raw := "Before\x1b]52;c;ignored\x07\x1b[31m\x9b32m\u202e\u2066\x00\r\nAfter"
 	safe := clean(raw)

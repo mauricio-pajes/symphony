@@ -16,13 +16,17 @@ cd tui
 go run .
 ```
 
-The console uses port 4000 when it cannot discover a running daemon.
+The console discovers running daemons owned by the current user. It reads
+explicit `--port` arguments and uses `lsof`, when available, to find a daemon's
+local listening port when the workflow supplies it. The console uses port 4000
+when it cannot discover a running daemon.
 Use `-url` for a specific daemon or repeated `-project` flags for an explicit
-list. To name a discovered project, put the display name on the first line
-of a `console-project` file beside its daemon executable.
-Queue rows show their project and selecting a row loads its details from
-the corresponding daemon. Project health appears in the header and Agents
-view.
+list. To name a discovered project, put the display name on the first line of
+a `console-project` file beside its absolute workflow path or daemon executable.
+The queue shows each project even when it has no active tickets or is offline.
+Expand a project to see its running, retrying and blocked tickets. The inspector
+loads the selected ticket from its own daemon and shows the latest reported
+activity and agent. The Agents view shows activity across all projects.
 
 ```sh
 go run . -project 'Sandbox=http://127.0.0.1:4847' \
@@ -78,12 +82,15 @@ to override automatic color detection.
 ## Navigate
 
 Use `1`, `2`, and `3` for Queue, Agents, and Timeline. In Queue, use
-`j/k` or the arrow keys to select tickets, `Enter` to focus the inspector,
-and `/` to filter by identifier, state, status, or provider. Press `Esc`
-to return to the queue or clear an active filter. Press `?` for help.
-In the alternate screen, click a tab or ticket to open it. The mouse
-wheel moves through tickets over the queue and scrolls the details
-under the pointer.
+`j/k` or the arrow keys to select rows. `Enter` toggles a project or opens
+a ticket's inspector. `Right` expands a project and then enters its tickets.
+`Left` returns to the project and collapses it from there. Use `Tab` to
+switch focus between the queue and inspector. `/` filters by project, ticket,
+state, status, agent or reported activity and temporarily reveals matching
+tickets inside collapsed projects. `Esc` returns to the queue or clears the
+filter. `?` shows help. In the alternate screen, click a project to toggle it,
+or click a tab or ticket to open it. The mouse wheel navigates the queue or
+scrolls the inspector under the pointer.
 
 ## Verify
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"os/user"
@@ -33,18 +34,20 @@ func (c *projectClient) discoverLocal() {
 	if err != nil {
 		return
 	}
-	output, err := exec.Command("ps", "-ww", "-U", owner.Username, "-o", "args=").Output()
+	output, err := exec.Command("ps", "-ww", "-U", owner.Username, "-o", "pid=,args=").Output()
 	if err != nil {
 		return
 	}
+	type localDaemon struct{ executable, directory string }
+	missingPort := make(map[string]localDaemon)
+	var pids []string
 	ports := make(map[int]bool)
 	names := make(map[string]bool)
-	for command := range strings.SplitSeq(string(output), "\n") {
-		executable, port, ok := daemonProcess(command)
-		if !ok || ports[port] {
-			continue
+	register := func(daemon localDaemon, port int) {
+		if ports[port] {
+			return
 		}
-		name := projectName(executable, port)
+		name := projectName(daemon.executable, daemon.directory, port)
 		if names[name] {
 			name = fmt.Sprintf("%s (%d)", name, port)
 		}
@@ -52,6 +55,57 @@ func (c *projectClient) discoverLocal() {
 			ports[port], names[name] = true, true
 		}
 	}
+	for line := range strings.SplitSeq(string(output), "\n") {
+		pid, command, _ := strings.Cut(strings.TrimSpace(line), " ")
+		if id, err := strconv.Atoi(pid); err != nil || id <= 0 {
+			continue
+		}
+		executable, port, ok := daemonProcess(command)
+		if !ok {
+			continue
+		}
+		daemon := localDaemon{executable: executable, directory: daemonWorkflowDir(command)}
+		if port > 0 {
+			register(daemon, port)
+		} else {
+			missingPort[pid] = daemon
+			pids = append(pids, pid)
+		}
+	}
+	if len(pids) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	sockets, _ := exec.CommandContext(ctx, "lsof", "-nP", "-a", "-p", strings.Join(pids, ","), "-iTCP", "-sTCP:LISTEN", "-Fpn").Output()
+	for pid, listeners := range daemonListeners(string(sockets)) {
+		if daemon, ok := missingPort[pid]; ok && len(listeners) == 1 {
+			for port := range listeners {
+				register(daemon, port)
+			}
+		}
+	}
+}
+
+func daemonListeners(fields string) map[string]map[int]bool {
+	listeners := make(map[string]map[int]bool)
+	var pid string
+	for line := range strings.SplitSeq(fields, "\n") {
+		switch {
+		case strings.HasPrefix(line, "p"):
+			pid = line[1:]
+		case pid != "" && strings.HasPrefix(line, "n"):
+			host, value, err := net.SplitHostPort(line[1:])
+			port, portErr := strconv.Atoi(value)
+			if err == nil && portErr == nil && port > 0 && port <= 65_535 && (host == "127.0.0.1" || host == "*" || host == "0.0.0.0") {
+				if listeners[pid] == nil {
+					listeners[pid] = make(map[int]bool)
+				}
+				listeners[pid][port] = true
+			}
+		}
+	}
+	return listeners
 }
 
 const daemonAcknowledgement = "--i-understand-that-this-will-be-running-without-the-usual-guardrails"
@@ -74,14 +128,42 @@ func daemonProcess(command string) (string, int, bool) {
 			port, _ = strconv.Atoi(strings.TrimPrefix(value, "--port="))
 		}
 	}
-	return executable, port, acknowledged && port > 0 && port <= 65_535
+	return executable, port, acknowledged && port >= 0 && port <= 65_535
 }
 
-func projectName(executable string, port int) string {
+func daemonWorkflowDir(command string) string {
+	args := strings.Fields(command)
+	if len(args) > 0 {
+		path := args[len(args)-1]
+		if filepath.IsAbs(path) && filepath.Ext(path) == ".md" {
+			return filepath.Dir(path)
+		}
+	}
+	return ""
+}
+
+func projectName(executable, workflowDir string, port int) string {
 	directory := filepath.Dir(executable)
 	if filepath.Base(directory) == "bin" && filepath.Base(filepath.Dir(directory)) == "elixir" {
 		directory = filepath.Dir(filepath.Dir(directory))
 	}
+	if workflowDir != "" {
+		if label := projectLabel(workflowDir); label != "" {
+			return label
+		}
+	}
+	if label := projectLabel(directory); label != "" {
+		return label
+	}
+	name := strings.TrimPrefix(filepath.Base(directory), "symphony-")
+	name = clean(strings.ReplaceAll(strings.TrimSuffix(name, "-runtime"), "-", " "))
+	if !validProjectName(name) {
+		return fmt.Sprintf("Symphony %d", port)
+	}
+	return name
+}
+
+func projectLabel(directory string) string {
 	labelPath := filepath.Join(directory, "console-project")
 	if info, err := os.Lstat(labelPath); err == nil && info.Mode().IsRegular() && info.Size() <= 512 {
 		if data, err := os.ReadFile(labelPath); err == nil {
@@ -91,12 +173,7 @@ func projectName(executable string, port int) string {
 			}
 		}
 	}
-	name := strings.TrimPrefix(filepath.Base(directory), "symphony-")
-	name = clean(strings.ReplaceAll(strings.TrimSuffix(name, "-runtime"), "-", " "))
-	if !validProjectName(name) {
-		return fmt.Sprintf("Symphony %d", port)
-	}
-	return name
+	return ""
 }
 
 func validProjectName(name string) bool {

@@ -100,21 +100,18 @@ func (m model) header() []string {
 		healthColor = m.palette.warning
 	}
 	if projects := m.snapshot.Projects; len(projects) > 0 {
-		var connected, offline []string
+		var connected int
 		for _, project := range projects {
 			if project.Err == nil {
-				connected = append(connected, project.Name)
-			} else {
-				offline = append(offline, project.Name)
+				connected++
 			}
 		}
-		health = fmt.Sprintf("Connected %d/%d  %s", len(connected), len(projects), strings.Join(connected, " · "))
-		if len(offline) == len(projects) {
-			health = "Offline  " + strings.Join(offline, " · ")
+		health = fmt.Sprintf("Connected %d/%d projects", connected, len(projects))
+		if connected < len(projects) {
 			healthColor = m.palette.warning
-		} else if len(offline) > 0 {
-			health += "  Offline  " + strings.Join(offline, " · ")
-			healthColor = m.palette.warning
+		}
+		if connected == 0 {
+			health = "All projects offline"
 		}
 	}
 	return []string{
@@ -288,12 +285,20 @@ func (m model) queueWidth() int {
 }
 
 func (m model) queueLines(width int) []string {
-	rows := m.filtered()
+	rows := m.queueEntries()
 	status, heading := "", "WORK QUEUE"
+	if len(m.snapshot.Projects) > 0 {
+		heading = "PROJECTS"
+	}
 	if !m.inspect {
 		heading = "> " + heading
 	}
-	title := fmt.Sprintf("%s  %d", heading, len(rows))
+	count := len(m.filtered())
+	noun := "tickets"
+	if count == 1 {
+		noun = "ticket"
+	}
+	title := fmt.Sprintf("%s  %d %s", heading, count, noun)
 	lines := []string{m.fill("  "+title, width, m.palette.rail, m.palette.text, true)}
 	if len(rows) == 0 {
 		switch {
@@ -307,21 +312,26 @@ func (m model) queueLines(width int) []string {
 		return append(lines, "  "+m.clip(status, width-2))
 	}
 
-	for _, row := range m.visibleQueueRows(rows) {
+	for _, entry := range m.visibleQueueRows(rows) {
+		if entry.project != nil {
+			lines = append(lines, m.projectLine(*entry.project, width))
+			continue
+		}
+		row := entry.ticket
 		tone := m.palette.text
-		if row.Status == "Blocked" {
+		if row.Status == "Blocked" || row.Status == "Retrying" {
 			tone = m.palette.warning
 		}
 		marker := "  "
 		var background color.Color
-		selected := row.key() == m.selected
+		selected := m.entrySelected(entry)
 		if selected {
 			marker, background = "> ", m.palette.selected
 		}
 		state := clean(row.Status)
 		label := clean(row.ID)
 		if row.Project != "" {
-			label += " · " + clean(row.Project)
+			label = "  " + label
 		} else if width >= 48 && row.State != "" {
 			label += "  " + clean(row.State)
 		}
@@ -332,8 +342,8 @@ func (m model) queueLines(width int) []string {
 	return lines
 }
 
-func (m model) visibleQueueRows(rows []ticket) []ticket {
-	current := slices.IndexFunc(rows, func(t ticket) bool { return t.key() == m.selected })
+func (m model) visibleQueueRows(rows []queueEntry) []queueEntry {
+	current := slices.IndexFunc(rows, m.entrySelected)
 	offset := max(0, current-m.bodyHeight()+2)
 	return rows[offset:min(len(rows), offset+m.bodyHeight()-1)]
 }
@@ -362,6 +372,9 @@ func (m model) selectedTicket() (ticket, bool) {
 		if row.Provider == "" {
 			row.Provider = observed.Provider
 		}
+		if row.LastMessage == "" {
+			row.LastMessage = observed.LastMessage
+		}
 	}
 	return row, true
 }
@@ -387,6 +400,9 @@ func (m *model) scrollBy(delta int) {
 }
 
 func (m model) issueLines(width int) []string {
+	if m.projectFocus != "" {
+		return m.projectLines(width)
+	}
 	row, found := m.selectedTicket()
 	if !found {
 		return []string{m.sectionHeading("INSPECTOR", width), "  Select a ticket to inspect"}
@@ -402,6 +418,7 @@ func (m model) issueLines(width int) []string {
 	lines = m.appendField(lines, "Project", clean(row.Project), width)
 	lines = m.appendField(lines, "Status", row.Status, width)
 	lines = m.appendField(lines, "Tracker state", row.State, width)
+	lines = m.appendField(lines, "Activity", row.LastMessage, width)
 	lines = m.appendField(lines, "Provider", providerName(row.Provider), width)
 	lines = m.appendField(lines, "Model", row.Model, width)
 	lines = m.appendField(lines, "Effort", row.Effort, width)
@@ -476,6 +493,9 @@ func (m model) timelineLines(width int) []string {
 		return m.appendField(lines, "Detail", m.detailErr.Error(), width)
 	}
 	if len(m.detail.Events) == 0 {
+		if row.LastMessage != "" {
+			return m.appendField(lines, formatTime(row.LastEventAt), row.LastMessage, width)
+		}
 		if row.LastEvent == "" {
 			return append(lines, "  No events reported for this ticket")
 		}
@@ -508,7 +528,7 @@ func (m model) appendField(lines []string, label, value string, width int) []str
 }
 
 func (m model) footer() []string {
-	hint := "  j/k Move  Enter Inspect  / Filter  ? Help  q Close"
+	hint := "  j/k Move  Enter Open  / Filter  ? Help  q Close"
 	if m.page != queuePage || m.inspect {
 		hint = "  j/k Scroll  Esc Queue  ? Help  q Close"
 	}
@@ -523,7 +543,7 @@ func (m model) footer() []string {
 	if m.showHelp {
 		lines = append(lines,
 			m.fill("  Tab Focus  1 Queue  2 Agents  3 Timeline", m.width, m.palette.rail, m.palette.text, false),
-			m.fill("  Esc Back  PgUp/PgDn Scroll  / Filter", m.width, m.palette.rail, m.palette.text, false),
+			m.fill("  "+m.glyph("←/→", "Left/Right")+" Collapse/Expand  Esc Back  / Filter", m.width, m.palette.rail, m.palette.text, false),
 		)
 	}
 	return lines

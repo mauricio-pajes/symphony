@@ -34,6 +34,11 @@ measurements make it impractical. [Owl](https://github.com/fuelen/owl) ·
 
 ## Layout concepts
 
+The shipped queue groups observed tickets by local project. Every discovered
+project has a header with its active ticket count or offline status. Its
+expandable rows lead to the ticket inspector and timeline. Project selection
+and expansion survive polling, and a filter temporarily opens matching groups.
+
 Examples below show **synthetic data and future fields**. The read-only
 implementation uses only facts currently available in the daemon.
 
