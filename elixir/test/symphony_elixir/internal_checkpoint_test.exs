@@ -1,0 +1,251 @@
+defmodule SymphonyElixir.InternalCheckpointTest do
+  use ExUnit.Case, async: true
+
+  alias SymphonyElixir.{InternalAdmission, InternalCheckpoint, InternalWorkflow}
+
+  @scope {"project", "issue"}
+  @artifact %{ref: "diff", revision: "candidate", heads: %{"example/store" => %{base: "base-a", head: "head-a"}}}
+  @identity %{
+    run_id: "run",
+    project_id: "project",
+    issue_id: "issue",
+    requirements_revision: "requirements",
+    policy_revision: "policy",
+    owner_id: "owner",
+    source_revision: "source",
+    independent_review: true
+  }
+  @outcome %{version: 1, status: :succeeded}
+
+  @tag :tmp_dir
+  test "commits each handoff with the lease and restores publication intent across boots", %{tmp_dir: tmp_dir} do
+    {state, workspace, journal} = journal(tmp_dir)
+    {:ok, run} = InternalWorkflow.new(@identity)
+    {:ok, checkpoint} = InternalCheckpoint.encode(run)
+    assert :ok = InternalAdmission.admit(journal, @scope, run.run_id, "workspace", checkpoint)
+
+    run = commit(journal, run, {:understanding, "requirements", "walkthrough"})
+    run = commit(journal, run, {:investigation, "requirements", "sources"})
+    assert :ok = InternalAdmission.resume(journal, @scope, {"run", 2})
+    assert {:ok, record} = InternalAdmission.lookup(journal, @scope)
+    assert {:ok, restored} = InternalCheckpoint.restore(record, observation(nil))
+    assert restored.phase == :planning
+    assert %{understanding_ref: "walkthrough", investigation_ref: "sources"} = InternalWorkflow.handoff(restored)
+
+    run = commit(journal, run, {:planning, "requirements", "plan", ["criterion"]})
+    run = commit(journal, run, {:implementation, "requirements", @artifact})
+    run = commit(journal, run, {:validation, "requirements", "candidate", %{"criterion" => "test evidence"}})
+    run = commit(journal, run, {:review, "requirements", "candidate", {:approved, "independent-review"}})
+    assert run.phase == :demo
+    assert InternalWorkflow.review_binding(run) == nil
+    assert {:parked, :unverified_phase} = settle(run, {:demo, "requirements", "candidate", ""}).status
+    run = commit(journal, run, {:demo, "requirements", "candidate", "demo"})
+    binding = InternalWorkflow.review_binding(run)
+    assert binding.generation == 7 and binding.heads == @artifact.heads
+    assert {:ok, record} = InternalAdmission.lookup(journal, @scope)
+    assert record.status == :review_pending
+    assert {:ok, ^run} = InternalCheckpoint.restore(record, observation(@artifact))
+    assert :ok = InternalAdmission.confirm_review(journal, @scope, {"run", 7})
+
+    approval = %{actor: "owner", ref: "decision", binding: binding}
+    event = {:approve, approval, binding}
+    observed = observation(@artifact)
+    assert {:ok, approved} = InternalCheckpoint.transition(journal, @scope, observed, event)
+    assert approved.phase == :code_complete
+
+    assert {:ok, reopened} = InternalAdmission.open(state, workspace, "next-boot")
+    assert {:ok, record} = InternalAdmission.lookup(reopened, @scope)
+    assert {:ok, ^approved} = InternalCheckpoint.restore(record, observed)
+    assert {:error, :invalid_review_approval} = InternalCheckpoint.transition(reopened, @scope, observed, event)
+    assert {:error, :human_review_required} = InternalAdmission.resume(reopened, @scope, {"run", 7})
+    stale = InternalAdmission.replace_checkpoint(reopened, @scope, {"run", 7}, checkpoint, checkpoint)
+    assert stale == {:error, :stale_checkpoint}
+
+    publication = %{id: approved.publication.id, binding: binding, review_refs: %{"example/store" => "pr-ref"}, qa_ref: "qa-list"}
+    assert {:ok, monitoring} = InternalCheckpoint.transition(reopened, @scope, observed, {:published, publication})
+    assert monitoring.phase == :review_monitoring
+    readiness = %{id: publication.id, binding: binding, approvals: true, checks: true, threads: true, environment: true}
+    assert {:ok, ready} = InternalCheckpoint.transition(reopened, @scope, observed, {:ready_for_test, readiness})
+    assert ready.phase == :ready_for_test
+    assert {:ok, record} = InternalAdmission.lookup(reopened, @scope)
+    assert {:ok, ^ready} = InternalCheckpoint.restore(record, observed)
+  end
+
+  test "enforces actor, package, publication, approvals and readiness independently" do
+    run = review_ready()
+    binding = InternalWorkflow.review_binding(run)
+    approval = %{actor: "owner", binding: binding, ref: "decision"}
+    assert {:error, :invalid_review_approval} = InternalWorkflow.approve_review(run, %{approval | actor: "provider"}, binding)
+    stale = %{binding | generation: binding.generation - 1}
+    denied = InternalWorkflow.approve_review(run, %{approval | binding: stale}, stale)
+    assert denied == {:error, :invalid_review_approval}
+    assert {:error, :invalid_review_approval} = InternalWorkflow.approve_review(run, %{approval | ref: ""}, binding)
+    assert {:error, :invalid_review_approval} = InternalWorkflow.approve_review(run, approval, %{binding | heads: %{}})
+    assert {:ok, approved} = InternalWorkflow.approve_review(run, approval, binding)
+    changed = %{requirements_revision: "new-requirements", workspace_revision: "new"}
+    assert {:error, :human_review_required} = InternalWorkflow.resume(approved, changed)
+    publication = %{id: approved.publication.id, binding: binding, review_refs: %{"example/store" => "pr"}, qa_ref: "qa"}
+    invalid = {:error, :invalid_publication_observation}
+    assert InternalWorkflow.observe_publication(approved, %{publication | review_refs: %{}}) == invalid
+    assert InternalWorkflow.observe_publication(approved, %{publication | id: "different"}) == invalid
+    assert {:ok, monitoring} = InternalWorkflow.observe_publication(approved, publication)
+
+    evidence = %{id: publication.id, binding: binding, approvals: true, checks: true, threads: true, environment: true}
+
+    for check <- [:approvals, :checks, :threads, :environment] do
+      assert {:error, :invalid_readiness_observation} = InternalWorkflow.observe_readiness(monitoring, Map.put(evidence, check, false))
+    end
+
+    assert {:error, :invalid_revisions} = InternalWorkflow.resume(run, %{requirements_revision: "requirements", workspace_revision: "new"})
+
+    assert {:error, :human_review_required} =
+             InternalWorkflow.resume(run, %{requirements_revision: "requirements", workspace_revision: "candidate"})
+  end
+
+  @tag :tmp_dir
+  test "blocks stale observations and interrupted attempts even after the container has drained", %{tmp_dir: tmp_dir} do
+    {_, _, journal} = journal(tmp_dir)
+    {:ok, run} = InternalWorkflow.new(@identity)
+    {:ok, checkpoint} = InternalCheckpoint.encode(run)
+    assert :ok = InternalAdmission.admit(journal, @scope, run.run_id, "workspace", checkpoint)
+    assert {:ok, record} = InternalAdmission.lookup(journal, @scope)
+    assert {:ok, ^run} = InternalCheckpoint.restore(record, observation(nil))
+
+    observed = observation(nil)
+
+    for key <- Map.keys(observed) do
+      assert {:error, :checkpoint_unconfirmed} = InternalCheckpoint.restore(record, Map.put(observed, key, "stale"))
+    end
+
+    assert {:error, :checkpoint_unconfirmed} = InternalCheckpoint.restore(%{record | checkpoint: "corrupt"}, observed)
+    malformed = %{record | checkpoint: Base.encode64(<<131, 255>>)}
+    assert {:error, :checkpoint_unconfirmed} = InternalCheckpoint.restore(malformed, observed)
+    assert {:error, :checkpoint_unconfirmed} = InternalCheckpoint.restore(%{record | status: :completed}, observed)
+    result = InternalCheckpoint.transition(journal, @scope, observed, {:published, %{}})
+    assert result == {:error, :checkpoint_unconfirmed}
+    assert {:error, :invalid_checkpoint} = InternalCheckpoint.encode(%{run | plan_ref: String.duplicate("x", 49_153)})
+
+    {:ok, running, attempt} = InternalWorkflow.start(run, "boot")
+    assert {:error, :invalid_checkpoint} = InternalCheckpoint.encode(running)
+    assert :ok = InternalAdmission.reserve(journal, @scope, attempt.id)
+
+    assert {:error, :invalid_checkpoint} =
+             InternalAdmission.finish(journal, @scope, attempt.id, :process_tree_absence_verified, :parked, "")
+
+    assert {:ok, record} = InternalAdmission.lookup(journal, @scope)
+    assert {:error, :checkpoint_unconfirmed} = InternalCheckpoint.restore(record, observed)
+    assert :ok = InternalAdmission.finish(journal, @scope, attempt.id, :process_tree_absence_verified, :parked)
+    assert {:ok, record} = InternalAdmission.lookup(journal, @scope)
+    assert {:error, :checkpoint_unconfirmed} = InternalCheckpoint.restore(record, observed)
+  end
+
+  @tag :tmp_dir
+  test "persists a committed block and refuses a malformed checkpoint field", %{tmp_dir: tmp_dir} do
+    {state, _, journal} = journal(tmp_dir)
+    {:ok, legacy} = InternalWorkflow.new(Map.drop(@identity, [:owner_id, :source_revision]))
+    assert {:ok, nil} = InternalCheckpoint.encode(legacy)
+    {:ok, run} = InternalWorkflow.new(@identity)
+    assert {:ok, checkpoint} = InternalCheckpoint.encode(run)
+    assert :ok = InternalAdmission.admit(journal, @scope, run.run_id, "workspace", checkpoint)
+    next = commit(journal, run, {:understanding, "requirements", ""})
+    assert {:ok, record} = InternalAdmission.lookup(journal, @scope)
+    assert {:ok, ^next} = InternalCheckpoint.restore(record, observation(nil))
+    invalid = InternalAdmission.replace_checkpoint(journal, @scope, {"run", 1}, checkpoint, "")
+    assert invalid == {:error, :invalid_checkpoint}
+
+    path = Path.join(state, "admission.json")
+    ledger = File.read!(path) |> Jason.decode!()
+    [entry] = ledger["records"]
+    File.write!(path, Jason.encode!(%{ledger | "records" => [%{entry | "checkpoint" => 1}]}))
+    assert {:error, :invalid_journal} = InternalAdmission.lookup(journal, @scope)
+  end
+
+  @tag :tmp_dir
+  test "rejects journal growth before (rather than after) replacing the ledger", %{tmp_dir: tmp_dir} do
+    {_, _, journal} = journal(tmp_dir)
+    checkpoint = String.duplicate("a", 65_536)
+
+    for n <- 1..15 do
+      assert :ok = InternalAdmission.admit(journal, {"project", "issue-#{n}"}, "run-#{n}", "workspace-#{n}", checkpoint)
+    end
+
+    rejected = InternalAdmission.admit(journal, {"project", "issue-16"}, "run-16", "workspace-16", checkpoint)
+    assert rejected == {:error, :journal_full}
+    assert {:ok, records} = InternalAdmission.records(journal)
+    assert map_size(records) == 15
+  end
+
+  test "rejects invalid life-cycle policy, missing handoffs and missing or malformed heads" do
+    assert {:error, :invalid_workflow} = InternalWorkflow.new(%{@identity | independent_review: false})
+    assert {:ok, run} = InternalWorkflow.new(@identity)
+    assert {:parked, :unverified_phase} = settle(run, {:understanding, "requirements", ""}).status
+    run = settle(run, {:understanding, "requirements", "u"})
+    assert {:parked, :unverified_phase} = settle(run, {:investigation, "requirements", ""}).status
+    run = settle(run, {:investigation, "requirements", "i"})
+    run = settle(run, {:planning, "requirements", "plan", ["criterion"]})
+
+    for artifact <- [nil, %{ref: "diff", revision: "candidate"}, %{@artifact | heads: %{"example" => %{head: "only"}}}] do
+      assert {:parked, :unverified_phase} = settle(run, {:implementation, "requirements", artifact}).status
+    end
+  end
+
+  defp review_ready do
+    {:ok, run} = InternalWorkflow.new(@identity)
+
+    [
+      {:understanding, "requirements", "u"},
+      {:investigation, "requirements", "i"},
+      {:planning, "requirements", "plan", ["criterion"]},
+      {:implementation, "requirements", @artifact},
+      {:validation, "requirements", "candidate", %{"criterion" => "test"}},
+      {:review, "requirements", "candidate", {:approved, "review"}},
+      {:demo, "requirements", "candidate", "demo"}
+    ]
+    |> Enum.reduce(run, fn verification, current -> settle(current, verification) end)
+  end
+
+  defp settle(run, verification) do
+    {:ok, running, attempt} = InternalWorkflow.start(run, "boot")
+    {:ok, next, _directive} = InternalWorkflow.record(running, attempt.id, @outcome, verification)
+    next
+  end
+
+  defp commit(journal, run, verification) do
+    {:ok, running, attempt} = InternalWorkflow.start(run, "boot")
+    assert :ok = InternalAdmission.reserve(journal, @scope, attempt.id)
+    assert :ok = InternalAdmission.attach(journal, @scope, attempt.id, "container")
+    {:ok, next, directive} = InternalWorkflow.record(running, attempt.id, @outcome, verification)
+    {:ok, checkpoint} = InternalCheckpoint.encode(next)
+
+    disposition =
+      case directive do
+        {:park, :human_review} -> :review_pending
+        {:park, _reason} -> :parked
+        _dispatch -> :ready
+      end
+
+    assert :ok = InternalAdmission.finish(journal, @scope, attempt.id, {:process_tree_drained, "container"}, disposition, checkpoint)
+    next
+  end
+
+  defp journal(tmp_dir) do
+    state = Path.join(tmp_dir, "state")
+    workspace = Path.join(tmp_dir, "workspaces")
+    File.mkdir!(state)
+    File.chmod!(state, 0o700)
+    File.mkdir!(workspace)
+    {:ok, journal} = InternalAdmission.initialize(state, workspace, "boot")
+    {state, workspace, journal}
+  end
+
+  defp observation(artifact) do
+    %{
+      workspace_id: "workspace",
+      source_revision: "source",
+      owner_id: "owner",
+      requirements_revision: "requirements",
+      policy_revision: "policy",
+      artifact: artifact
+    }
+  end
+end

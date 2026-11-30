@@ -9,11 +9,18 @@ defmodule SymphonyElixir.InternalDispatch do
   the durable record in charge of redispatch.
   """
 
-  alias SymphonyElixir.{AgentProfiles, AgentRouter, EngineeringPolicy, InternalAdmission, InternalWorkflow}
+  alias SymphonyElixir.AgentProfiles
+  alias SymphonyElixir.AgentRouter
   alias SymphonyElixir.AgentRouter.Request
+  alias SymphonyElixir.EngineeringPolicy
+  alias SymphonyElixir.InternalAdmission
+  alias SymphonyElixir.InternalCheckpoint
   alias SymphonyElixir.InternalContainerWorker, as: Worker
+  alias SymphonyElixir.InternalNativeChecks
+  alias SymphonyElixir.InternalWorkflow
 
   @type routing :: %{
+          optional(:native_validation) => %{registry: map(), changed_paths: [String.t()]},
           request: Request.t(),
           profiles: [AgentProfiles.Profile.t()],
           availability: AgentProfiles.Availability.t(),
@@ -23,7 +30,8 @@ defmodule SymphonyElixir.InternalDispatch do
   @type prepared :: %{
           attempt: InternalWorkflow.attempt(),
           decision: AgentRouter.decision(),
-          lease: Worker.lease()
+          lease: Worker.lease(),
+          native_checks: InternalNativeChecks.t() | nil
         }
 
   @type verifier :: (-> InternalWorkflow.verification() | nil)
@@ -40,9 +48,9 @@ defmodule SymphonyElixir.InternalDispatch do
          {:ok, workspace_id} <- Worker.workspace_id(worker, workspace),
          {:ok, request} <- request(routing.request, attempt, workspace_id),
          {:ok, decision} <- AgentRouter.route(request, routing.profiles, routing.availability),
-         {:ok, command} <- routing.command_for.(decision.target),
+         {:ok, command, native_checks} <- command(routing, run, decision.target),
          {:ok, lease} <- Worker.prepare(worker, journal, attempt, workspace, command) do
-      {:ok, run, %{attempt: attempt, decision: decision, lease: lease}}
+      {:ok, run, %{attempt: attempt, decision: decision, lease: lease, native_checks: native_checks}}
     end
   end
 
@@ -64,8 +72,10 @@ defmodule SymphonyElixir.InternalDispatch do
          {:ok, ^identity} <- attached_identity(journal, scope, attempt.id),
          {:ok, candidate} <- Worker.outcome(lease, result),
          {:ok, proof} <- Worker.drain(worker, attempt.id, identity),
-         {:ok, next, directive} <- InternalWorkflow.record(run, attempt.id, candidate, verification(candidate, verify)),
-         :ok <- InternalAdmission.finish(journal, scope, attempt.id, proof, disposition(directive)) do
+         verification = verification(candidate, verify, run, Map.get(prepared, :native_checks)),
+         {:ok, next, directive} <- InternalWorkflow.record(run, attempt.id, candidate, verification),
+         {:ok, checkpoint} <- InternalCheckpoint.encode(next),
+         :ok <- InternalAdmission.finish(journal, scope, attempt.id, proof, disposition(directive), checkpoint) do
       {:ok, next, directive}
     else
       false -> {:error, :stale_attempt}
@@ -90,6 +100,28 @@ defmodule SymphonyElixir.InternalDispatch do
 
   defp recovery_proof(worker, attempt_id, nil), do: Worker.drain_pending(worker, attempt_id)
   defp recovery_proof(worker, attempt_id, identity), do: Worker.drain(worker, attempt_id, identity)
+
+  defp command(%{native_validation: %{registry: registry, changed_paths: paths}}, %{phase: :validation} = run, _target)
+       when is_map(registry) do
+    with policy when not is_nil(policy) <- run.engineering_policy,
+         registry = with_candidate(registry, run.artifact),
+         {:ok, native} <- InternalNativeChecks.prepare(policy, paths, registry) do
+      {:ok, native.command, native}
+    else
+      _unavailable -> {:error, :invalid_native_checks}
+    end
+  end
+
+  defp command(%{native_validation: _invalid}, %{phase: :validation}, _target), do: {:error, :invalid_native_checks}
+
+  defp command(routing, _run, target) do
+    with {:ok, command} <- routing.command_for.(target), do: {:ok, command, nil}
+  end
+
+  defp with_candidate(registry, artifact) do
+    commits = get_in(artifact, [:heads, registry["repository"]])
+    Map.put(registry, "candidate", %{artifact: artifact, commits: commits})
+  end
 
   defp engineering_scope(nil, _request), do: :ok
 
@@ -129,8 +161,17 @@ defmodule SymphonyElixir.InternalDispatch do
     end
   end
 
-  defp verification(%{status: status}, verify) when status in [:succeeded, :changes_requested], do: verify.()
-  defp verification(_candidate, _verify), do: nil
+  defp verification(%{status: :succeeded}, verify, run, %{checks: _checks} = native) do
+    with {:validation, requirements, revision, evidence} <- verify.(),
+         binding when not is_nil(binding) <- InternalWorkflow.engineering_binding(run) do
+      {:validation, requirements, revision, evidence, InternalNativeChecks.receipt(native, binding)}
+    else
+      _unverified -> nil
+    end
+  end
+
+  defp verification(%{status: status}, verify, _run, nil) when status in [:succeeded, :changes_requested], do: verify.()
+  defp verification(_candidate, _verify, _run, _native), do: nil
 
   defp disposition({:park, :human_review}), do: :review_pending
   defp disposition({:park, _reason}), do: :parked

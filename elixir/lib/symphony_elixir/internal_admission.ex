@@ -19,6 +19,7 @@ defmodule SymphonyElixir.InternalAdmission do
   @version 1
   @max_records 512
   @max_bytes 1_048_576
+  @max_checkpoint_bytes 65_536
   @max_generation 9_007_199_254_740_991
   @statuses %{
     ready: "ready",
@@ -37,6 +38,7 @@ defmodule SymphonyElixir.InternalAdmission do
   @type lease :: %{boot_id: String.t(), generation: pos_integer(), process_identity: String.t() | nil}
   @type disposition :: :ready | :parked | :review_pending | :human_review | :completed
   @type record :: %{
+          optional(:checkpoint) => String.t(),
           project_id: String.t(),
           issue_id: String.t(),
           run_id: String.t(),
@@ -88,10 +90,10 @@ defmodule SymphonyElixir.InternalAdmission do
   def records(journal), do: read_records(journal)
 
   @doc "Admits a previously unrecorded issue after host authorization."
-  @spec admit(t(), scope(), String.t(), String.t()) :: :ok | {:error, term()}
-  def admit(journal, {project_id, issue_id} = scope, run_id, workspace_id) do
+  @spec admit(t(), scope(), String.t(), String.t(), String.t() | nil) :: :ok | {:error, term()}
+  def admit(journal, {project_id, issue_id} = scope, run_id, workspace_id, checkpoint \\ nil) do
     with :ok <- validate_scope(scope),
-         true <- identifier?(run_id) and identifier?(workspace_id),
+         true <- identifier?(run_id) and identifier?(workspace_id) and checkpoint?(checkpoint),
          {:ok, records} <- read_records(journal),
          :ok <- check_admission(records, scope, run_id, workspace_id) do
       record = %{
@@ -105,7 +107,7 @@ defmodule SymphonyElixir.InternalAdmission do
         lease: nil
       }
 
-      persist(journal, Map.put(records, scope, record))
+      persist(journal, Map.put(records, scope, put_checkpoint(record, checkpoint)))
     else
       false -> {:error, :invalid_admission}
       error -> error
@@ -134,9 +136,30 @@ defmodule SymphonyElixir.InternalAdmission do
   A pending lease requires verified absence of its entire process tree. An
   attached lease requires verified exit of the recorded process identity.
   """
-  @spec finish(t(), scope(), attempt_id(), proof(), disposition()) :: :ok | {:error, term()}
-  def finish(journal, scope, attempt_id, proof, disposition) when is_map_key(@statuses, disposition) do
-    update(journal, scope, &finish_record(&1, attempt_id, proof, disposition))
+  @spec finish(t(), scope(), attempt_id(), proof(), disposition(), String.t() | nil) :: :ok | {:error, term()}
+  def finish(journal, scope, attempt_id, proof, disposition, checkpoint \\ nil) when is_map_key(@statuses, disposition) do
+    if checkpoint?(checkpoint) do
+      update(journal, scope, &finish_record_with_checkpoint(&1, attempt_id, proof, disposition, checkpoint))
+    else
+      {:error, :invalid_checkpoint}
+    end
+  end
+
+  @doc "Atomically replaces an inactive checkpoint matched by generation and exact previous value."
+  @spec replace_checkpoint(t(), scope(), binding(), String.t(), String.t()) :: :ok | {:error, term()}
+  def replace_checkpoint(journal, scope, {run_id, generation}, previous, next) do
+    if is_binary(next) and checkpoint?(next) do
+      update(journal, scope, fn
+        %{status: :human_review, lease: nil, checkpoint: ^previous} = record
+        when record.run_id == run_id and record.generation == generation ->
+          {:ok, %{record | checkpoint: next}}
+
+        _mismatch ->
+          {:error, :stale_checkpoint}
+      end)
+    else
+      {:error, :invalid_checkpoint}
+    end
   end
 
   @doc "Records a host observation of Human Review for the matching projected milestone."
@@ -250,8 +273,12 @@ defmodule SymphonyElixir.InternalAdmission do
     suffix = Base.encode16(:crypto.strong_rand_bytes(12), case: :lower)
     temporary = Path.join(journal.root, ".admission-#{suffix}")
 
-    with :ok <- check_directory(journal) do
-      atomic_replace(journal, temporary, data)
+    if byte_size(data) <= @max_bytes do
+      with :ok <- check_directory(journal) do
+        atomic_replace(journal, temporary, data)
+      end
+    else
+      {:error, :journal_full}
     end
   end
 
@@ -324,6 +351,12 @@ defmodule SymphonyElixir.InternalAdmission do
 
   defp finish_record(_record, _attempt_id, _proof, _disposition), do: {:error, :stale_lease}
 
+  defp finish_record_with_checkpoint(record, attempt_id, proof, disposition, checkpoint) do
+    with {:ok, settled} <- finish_record(record, attempt_id, proof, disposition) do
+      {:ok, put_checkpoint(settled, checkpoint)}
+    end
+  end
+
   defp verified_exit?(%{process_identity: nil}, :process_tree_absence_verified), do: true
   defp verified_exit?(%{process_identity: id}, {:process_tree_drained, id}) when is_binary(id), do: true
   defp verified_exit?(_lease, _proof), do: false
@@ -386,25 +419,40 @@ defmodule SymphonyElixir.InternalAdmission do
            "lease" => raw_lease
          } = entry
        )
-       when map_size(entry) == 8 and is_integer(generation) and generation in 0..@max_generation do
+       when is_integer(generation) and generation in 0..@max_generation do
     with true <- Enum.all?([project_id, issue_id, run_id, workspace_id, boot_id], &identifier?/1),
+         {:ok, checkpoint} <- decode_checkpoint(entry),
          {state, _name} <- Enum.find(@statuses, fn {_key, name} -> name == status end),
          {:ok, lease} <- decode_lease(raw_lease, boot_id, generation, state) do
-      {:ok,
-       %{
-         project_id: project_id,
-         issue_id: issue_id,
-         run_id: run_id,
-         workspace_id: workspace_id,
-         boot_id: boot_id,
-         generation: generation,
-         status: state,
-         lease: lease
-       }}
+      record = %{
+        project_id: project_id,
+        issue_id: issue_id,
+        run_id: run_id,
+        workspace_id: workspace_id,
+        boot_id: boot_id,
+        generation: generation,
+        status: state,
+        lease: lease
+      }
+
+      {:ok, put_checkpoint(record, checkpoint)}
     end
   end
 
   defp decode_record(_entry), do: :invalid
+
+  defp decode_checkpoint(entry) when map_size(entry) == 8, do: {:ok, nil}
+
+  defp decode_checkpoint(%{"checkpoint" => checkpoint} = entry) when map_size(entry) == 9 and is_binary(checkpoint) do
+    if checkpoint?(checkpoint), do: {:ok, checkpoint}, else: :invalid
+  end
+
+  defp decode_checkpoint(_entry), do: :invalid
+
+  defp checkpoint?(nil), do: true
+  defp checkpoint?(checkpoint), do: is_binary(checkpoint) and byte_size(checkpoint) in 1..@max_checkpoint_bytes
+  defp put_checkpoint(record, nil), do: record
+  defp put_checkpoint(record, checkpoint), do: Map.put(record, :checkpoint, checkpoint)
 
   defp decode_lease(nil, _boot_id, _generation, _state), do: {:ok, nil}
 

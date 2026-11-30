@@ -93,6 +93,39 @@ workflow runner. The initial receipt covers one repository and uses the
 existing artifact revision. Multi-repository approval and durable report
 recovery belong to the checkpoint extension.
 
+## Recoverable internal lifecycle
+
+An admitted run with an owner and a verified source revision starts with
+Understanding and Investigation. Their evidence references, the plan, and
+the candidate move through the existing handoff. Independent Review leads
+to a revision-bound demo. Human Review is projected only once the demo
+evidence is verified.
+
+The admission ledger writes the checkpoint and releases the matching lease
+in one atomic replacement. Legacy records still decode. Checkpoint data
+has its own version and size limit and stays in the scheduler's private
+directory. One daemon owns that directory. A restart resumes an eligible
+committed phase only after matching the workspace identity, tracker
+source, authority, policy, requirements and candidate. An interrupted
+attempt must first have its lease reconciled and stays parked if the
+generation has no committed checkpoint.
+
+The owner approval event pins the exact candidate base/head map, evidence
+and generation. The host authenticates the owner and independently observes
+the package. The approval creates a stable publication intent on the same
+ledger. A publisher must reconcile remote state before any retry and
+submit readback for each repository and the QA list. The readiness
+observation separately verifies approvals, required checks, review
+threads and the test environment. Stale heads require revalidation and
+fresh approval. The workflow has no merge or deployment action.
+
+Native check IDs resolve to operator-owned command bindings. The existing
+validation lease checks the admitted candidate and runs them without
+networking or credentials. Build tools can use a bounded private scratch
+copy. The original workspace stays read-only. A missing command or a
+nonzero exit prevents a validation receipt. This adds no second scheduler
+or state store.
+
 ## Alternatives and consequences
 
 - **External states as phases** are enough for the first increment. Multiple

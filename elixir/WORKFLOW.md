@@ -33,6 +33,7 @@ agent:
   max_concurrent_agents: 10
   max_turns: 20
   # Configure internal_pilot in a separate workflow for a single synthetic issue.
+  # Use recoverable_fixture with a loopback tracker to exercise checkpoints and native validation.
   # Set internal_pilot.implementation to codex to enable the authenticated PILOT-2 fixture.
   # Use multi_agent with the PILOT-3 fixture for Gemini, Codex and Claude Code.
   # Use api_demo with PILOT-4 and a trusted, absolute demo_runner path for the Stockroom example.

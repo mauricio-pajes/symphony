@@ -26,7 +26,7 @@ defmodule SymphonyElixir.InternalContainerWorker do
   defstruct @enforce_keys
 
   @opaque t :: %__MODULE__{socket: Path.t(), engine_id: String.t(), workspace_root: Path.t()}
-  @type command :: %{image: String.t(), argv: [String.t()]}
+  @type command :: %{optional(:validation_scratch) => boolean(), image: String.t(), argv: [String.t()]}
   @opaque lease :: %{attempt_id: InternalAdmission.attempt_id(), identity: String.t()}
   @type candidate :: %{version: 1, status: :succeeded | :retryable | :blocked | :changes_requested}
   @opaque result :: %{attempt_id: InternalAdmission.attempt_id(), identity: String.t(), candidate: candidate() | nil}
@@ -189,7 +189,9 @@ defmodule SymphonyElixir.InternalContainerWorker do
       Enum.all?([entry | args], &(is_binary(&1) and String.valid?(&1) and not String.contains?(&1, <<0>>)))
   end
 
-  defp container_options(worker, path, stat, attempt, %{image: image, argv: [entry | args]}) do
+  defp container_options(worker, path, stat, attempt, %{image: image, argv: [entry | args]} = command) do
+    scratch = attempt.phase == :validation and Map.get(command, :validation_scratch, false)
+
     %{
       Image: image,
       Entrypoint: [entry],
@@ -204,10 +206,10 @@ defmodule SymphonyElixir.InternalContainerWorker do
         CapDrop: ["ALL"],
         SecurityOpt: ["no-new-privileges"],
         ReadonlyRootfs: true,
-        PidsLimit: 128,
-        Memory: 536_870_912,
+        PidsLimit: if(scratch, do: 256, else: 128),
+        Memory: if(scratch, do: 4_294_967_296, else: 536_870_912),
         LogConfig: %{Type: "local", Config: %{"max-size" => "64k", "max-file" => "1", "compress" => "false"}},
-        Tmpfs: %{"/tmp" => "rw,noexec,nosuid,nodev,size=67108864"},
+        Tmpfs: %{"/tmp" => validation_tmpfs(scratch)},
         Mounts: [
           %{
             Type: "bind",
@@ -220,6 +222,9 @@ defmodule SymphonyElixir.InternalContainerWorker do
       }
     }
   end
+
+  defp validation_tmpfs(true), do: "rw,nosuid,nodev,size=2147483648"
+  defp validation_tmpfs(false), do: "rw,noexec,nosuid,nodev,size=67108864"
 
   defp terminal_outcome(worker, id, 0) do
     path = "/containers/" <> id <> "/logs?stdout=true&tail=1"

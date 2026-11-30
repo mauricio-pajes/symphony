@@ -448,6 +448,31 @@ For additional repositories, admission and native verifier bindings
 belong to the project integration. See the
 [internal workflow ADR](../docs/adr-0003-internal-workflow.md#repository-engineering-checks).
 
+### Recoverable engineering lifecycle
+
+The optional lifecycle adds Understanding, Investigation, and a verified
+demo to the existing phases. It stores accepted handoffs in the admission
+ledger and requires a distinct, authenticated owner decision for Code
+Complete. The host observes publication and readiness separately.
+
+To exercise checkpoint recovery with simulated Linear, run the local
+pilot script from the [fixture setup](#isolated-internal-phase-fixture).
+Its recoverable mode stops the daemon between Investigation and Planning,
+starts a new daemon on the same ledger, and reaches Human Review without
+repeating the recorded phases. The direct WORKFLOW option is
+`agent.internal_pilot.implementation: recoverable_fixture` and requires a
+loopback tracker endpoint.
+
+Project adapters pass a trusted `native_validation` registry with an
+immutable image ID, exact repository, command lists by check ID, and
+verified changed paths. The validation lease takes base and head from the
+admitted artifact, verifies the checkout, and runs the required commands.
+Set `scratch` when the test tools need a writable copy. Base and head
+are exposed as `SYMPHONY_NATIVE_BASE` and `SYMPHONY_NATIVE_HEAD` in Git
+mode. The image supplies dependencies and local test services.
+Read the [lifecycle and recovery decision](../docs/adr-0003-internal-workflow.md#recoverable-internal-lifecycle)
+for the checkpoint and host adapter contract.
+
 ### Minimal workflow example
 
 Minimal example:

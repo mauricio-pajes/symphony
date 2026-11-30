@@ -157,9 +157,13 @@ class LinearFixture:
     def block_read_for_crash(self):
         if self.mode == "crash":
             return self.reads == 2
-        if self.mode != "queue-crash" or self.read_blocked.is_set() or not self.ledger_path.exists():
+        if self.mode not in ("queue-crash", "recoverable-restart") or self.read_blocked.is_set():
+            return False
+        if not self.ledger_path.exists():
             return False
         records = json.loads(self.ledger_path.read_text())["records"]
+        if self.mode == "recoverable-restart":
+            return any(record["generation"] == 2 and record["lease"] is None for record in records)
         return any((record["lease"] or {}).get("process_identity") for record in records)
 
 
@@ -196,6 +200,8 @@ def write_workflow(root, server, args):
     workspace.mkdir()
     journal.mkdir(mode=0o700)
     implementation = ""
+    if server.fixture.mode == "recoverable-restart":
+        implementation = "    implementation: recoverable_fixture\n"
     if server.fixture.repository:
         mode = "api_demo" if server.fixture.api else "multi_agent" if server.fixture.multi else "codex"
         implementation = f"    implementation: {mode}\n"
@@ -299,6 +305,7 @@ def run_case(args, mode):
             thread.start()
             try:
                 verify = {"crash": verify_crash, "queue-crash": verify_crash, "queue": verify_queue,
+                          "recoverable-restart": verify_checkpoint_restart,
                           "queue-retry": verify_queue, "queue-start-unconfirmed": verify_unconfirmed_start}.get(mode, verify_case)
                 verify(args, mode, root, server, log)
             except Exception:
@@ -509,6 +516,38 @@ def verify_crash(args, mode, root, server, log):
     print(f"{mode}: attached worker drained after BEAM restart; generation 1 parked, no review transition")
 
 
+def verify_checkpoint_restart(args, mode, root, server, log):
+    fixture = server.fixture
+    workflow = write_workflow(root, server, args)
+    fixture.ledger_path = root / "state" / "admission.json"
+    port = daemon_port()
+    daemon = start_daemon(args.binary, workflow, port, log)
+    try:
+        assert fixture.read_blocked.wait(20), daemon_logs(log)
+        [record] = json.loads(fixture.ledger_path.read_text())["records"]
+        assert record["generation"] == 2 and record["lease"] is None and record.get("checkpoint")
+        daemon.kill()
+        daemon.wait(5)
+    finally:
+        fixture.release_read.set()
+        stop_daemon(daemon)
+
+    restarted = start_daemon(args.binary, workflow, port, log)
+    try:
+        await_blocked(restarted, port, "human review", "Human Review")
+    finally:
+        stop_daemon(restarted)
+
+    [record] = json.loads(fixture.ledger_path.read_text())["records"]
+    assert record["generation"] == 7 and record["status"] == "human_review" and record["lease"] is None
+    output = daemon_logs(log)
+    assert "restored phase=planning generation=2" in output, output
+    for phase in ("understanding", "investigation", "planning", "implementation", "validation", "review", "demo"):
+        assert output.count(f"started phase={phase} ") == 1, output
+    assert fixture.changes == 1 and not fixture.unexpected
+    print(f"{mode}: resumed planning after restart, verified native check, and reached Human Review once")
+
+
 def verify_queue(args, mode, root, server, log):
     fixture = server.fixture
     workflow = write_workflow(root, server, args)
@@ -595,7 +634,8 @@ def main():
     parser.add_argument("--api-image", help="Optional pinned Python image for the API demo cases")
     args = parser.parse_args()
     args.binary = args.binary.resolve()
-    for mode in ("normal", "codex", "codex-invalid", "multi", "multi-rejected", "lost-ack-applied", "lost-ack-active", "edited", "crash"):
+    for mode in ("normal", "codex", "codex-invalid", "multi", "multi-rejected", "lost-ack-applied", "lost-ack-active",
+                 "edited", "crash", "recoverable-restart"):
         run_case(args, mode)
     if args.api_image:
         for mode in ("api", "api-demo-failed", "queue", "queue-crash", "queue-retry", "queue-start-unconfirmed"):

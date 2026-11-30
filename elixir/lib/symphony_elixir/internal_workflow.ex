@@ -9,7 +9,7 @@ defmodule SymphonyElixir.InternalWorkflow do
 
   alias SymphonyElixir.EngineeringPolicy
 
-  @worker_phases [:planning, :implementation, :validation, :review]
+  @worker_phases [:understanding, :investigation, :planning, :implementation, :validation, :review, :demo]
   @max_criteria 64
   @max_reference_bytes 1024
 
@@ -27,6 +27,13 @@ defmodule SymphonyElixir.InternalWorkflow do
     :review_ref,
     :engineering_policy,
     :engineering_report,
+    :owner_id,
+    :source_revision,
+    :understanding_ref,
+    :investigation_ref,
+    :demo_ref,
+    :publication,
+    :qa_ref,
     phase: :planning,
     status: :ready,
     independent_review: false,
@@ -39,8 +46,8 @@ defmodule SymphonyElixir.InternalWorkflow do
     evidence: %{}
   ]
 
-  @type worker_phase :: :planning | :implementation | :validation | :review
-  @type phase :: worker_phase() | :human_review
+  @type worker_phase :: :understanding | :investigation | :planning | :implementation | :validation | :review | :demo
+  @type phase :: worker_phase() | :human_review | :code_complete | :review_monitoring | :ready_for_test
   @type attempt_id :: {run_id :: String.t(), boot_id :: String.t(), generation :: pos_integer()}
   @type hold_reason ::
           :operator_pause
@@ -52,7 +59,11 @@ defmodule SymphonyElixir.InternalWorkflow do
           | :unverified_phase
           | :engineering_checks_blocked
           | :human_review
-  @type artifact :: %{ref: String.t(), revision: String.t()}
+          | :publication_pending
+          | :review_monitoring
+          | :ready_for_test
+  @type heads :: %{required(String.t()) => %{base: String.t(), head: String.t()}}
+  @type artifact :: %{optional(:heads) => heads(), ref: String.t(), revision: String.t()}
   @type correction :: %{artifact: artifact(), findings_ref: String.t()}
   @type evidence :: %{optional(String.t()) => String.t()}
   @type handoff :: %{
@@ -60,6 +71,9 @@ defmodule SymphonyElixir.InternalWorkflow do
           artifact: artifact() | nil,
           correction: correction() | nil,
           review_ref: String.t() | nil,
+          understanding_ref: String.t() | nil,
+          investigation_ref: String.t() | nil,
+          demo_ref: String.t() | nil,
           engineering_report: EngineeringPolicy.report() | nil,
           criteria: [String.t()],
           open_criteria: [String.t()],
@@ -78,11 +92,13 @@ defmodule SymphonyElixir.InternalWorkflow do
   @type review_verdict :: {:approved, review_ref :: String.t()} | {:changes_requested, findings_ref :: String.t()}
   @type engineering_validation :: {:validation, String.t(), String.t(), evidence(), EngineeringPolicy.receipt()}
   @type verification ::
-          {:planning, requirements_revision :: String.t(), plan_ref :: String.t(), [criterion_id :: String.t()]}
+          {:understanding | :investigation, String.t(), String.t()}
+          | {:planning, requirements_revision :: String.t(), plan_ref :: String.t(), [criterion_id :: String.t()]}
           | {:implementation, requirements_revision :: String.t(), artifact()}
           | {:validation, requirements_revision :: String.t(), artifact_revision :: String.t(), evidence()}
           | engineering_validation()
           | {:review, requirements_revision :: String.t(), artifact_revision :: String.t(), review_verdict()}
+          | {:demo, requirements_revision :: String.t(), artifact_revision :: String.t(), String.t()}
   @type directive :: :dispatch | :retry | {:park, hold_reason()}
   @type t :: %__MODULE__{
           run_id: String.t(),
@@ -97,6 +113,13 @@ defmodule SymphonyElixir.InternalWorkflow do
           review_ref: String.t() | nil,
           engineering_policy: EngineeringPolicy.t() | nil,
           engineering_report: EngineeringPolicy.report() | nil,
+          owner_id: String.t() | nil,
+          source_revision: String.t() | nil,
+          understanding_ref: String.t() | nil,
+          investigation_ref: String.t() | nil,
+          demo_ref: String.t() | nil,
+          publication: map() | nil,
+          qa_ref: String.t() | nil,
           phase: phase(),
           status: :ready | :running | {:parked, hold_reason()},
           independent_review: boolean(),
@@ -113,13 +136,14 @@ defmodule SymphonyElixir.InternalWorkflow do
   @spec new(map()) :: {:ok, t()} | {:error, :invalid_workflow}
   def new(attrs) do
     identity = Map.take(attrs, @enforce_keys)
-    policy = Map.take(attrs, [:independent_review, :retry_limit, :correction_limit, :engineering_policy])
+    policy = Map.take(attrs, [:independent_review, :retry_limit, :correction_limit, :engineering_policy, :owner_id, :source_revision])
 
     with true <- map_size(identity) == length(@enforce_keys) and Enum.all?(Map.values(identity), &reference?/1),
          run = struct!(__MODULE__, Map.merge(identity, policy)),
          true <- is_boolean(run.independent_review) and budget?(run.retry_limit) and budget?(run.correction_limit),
-         true <- engineering_policy?(run.engineering_policy, run.policy_revision) do
-      {:ok, run}
+         true <- engineering_policy?(run.engineering_policy, run.policy_revision),
+         true <- lifecycle_policy?(run) do
+      {:ok, %{run | phase: first_phase(run)}}
     else
       false -> {:error, :invalid_workflow}
     end
@@ -192,6 +216,9 @@ defmodule SymphonyElixir.InternalWorkflow do
       artifact: run.artifact,
       correction: run.correction,
       review_ref: run.review_ref,
+      understanding_ref: run.understanding_ref,
+      investigation_ref: run.investigation_ref,
+      demo_ref: run.demo_ref,
       engineering_report: run.engineering_report,
       criteria: run.criteria,
       open_criteria: Enum.reject(run.criteria, &Map.has_key?(run.evidence, &1)),
@@ -227,6 +254,72 @@ defmodule SymphonyElixir.InternalWorkflow do
 
   def engineering_binding(%__MODULE__{}), do: nil
 
+  @doc "Returns the exact package that the owner can approve after the demo."
+  @spec review_binding(t()) :: map() | nil
+  def review_binding(%__MODULE__{owner_id: owner, demo_ref: demo, artifact: %{revision: revision, heads: heads}} = run)
+      when is_binary(owner) and is_binary(demo) do
+    %{
+      project_id: run.project_id,
+      issue_id: run.issue_id,
+      run_id: run.run_id,
+      generation: run.generation,
+      requirements_revision: run.requirements_revision,
+      policy_revision: run.policy_revision,
+      source_revision: run.source_revision,
+      artifact_revision: revision,
+      heads: heads,
+      demo_ref: demo,
+      review_ref: run.review_ref
+    }
+  end
+
+  def review_binding(%__MODULE__{}), do: nil
+
+  @doc "Stages an owner-approved publication intent. The host authenticates the actor and observes the current package."
+  @spec approve_review(t(), map(), map()) :: {:ok, t()} | {:error, :invalid_review_approval}
+  def approve_review(
+        %__MODULE__{phase: :human_review, status: {:parked, :human_review}, owner_id: owner} = run,
+        %{actor: owner, binding: binding, ref: ref},
+        binding
+      )
+      when is_binary(owner) and is_map(binding) do
+    if binding == review_binding(run) and reference?(ref) do
+      id = :crypto.hash(:sha256, Jason.encode!([run.run_id, run.generation, ref])) |> Base.encode16(case: :lower)
+      pending = %{id: id, actor: owner, approval_ref: ref, binding: binding}
+      {:ok, hold(%{run | phase: :code_complete, publication: pending}, :publication_pending)}
+    else
+      {:error, :invalid_review_approval}
+    end
+  end
+
+  def approve_review(%__MODULE__{}, _approval, _observed), do: {:error, :invalid_review_approval}
+
+  @doc "Confirms published review targets and the QA list after authoritative readback."
+  @spec observe_publication(t(), map()) :: {:ok, t()} | {:error, :invalid_publication_observation}
+  def observe_publication(
+        %__MODULE__{phase: :code_complete, publication: %{id: id, binding: binding}} = run,
+        %{id: id, binding: binding, review_refs: refs, qa_ref: qa_ref}
+      ) do
+    if reference?(qa_ref) and verified_criteria?(Map.keys(binding.heads), refs) do
+      publication = Map.put(run.publication, :review_refs, refs)
+      {:ok, hold(%{run | phase: :review_monitoring, publication: publication, qa_ref: qa_ref}, :review_monitoring)}
+    else
+      {:error, :invalid_publication_observation}
+    end
+  end
+
+  def observe_publication(%__MODULE__{}, _observed), do: {:error, :invalid_publication_observation}
+
+  @doc "Records readiness only after the host verifies all four review and environment conditions."
+  @spec observe_readiness(t(), map()) :: {:ok, t()} | {:error, :invalid_readiness_observation}
+  def observe_readiness(
+        %__MODULE__{phase: :review_monitoring, publication: %{id: id, binding: binding}} = run,
+        %{id: id, binding: binding, approvals: true, checks: true, threads: true, environment: true}
+      ),
+      do: {:ok, hold(%{run | phase: :ready_for_test}, :ready_for_test)}
+
+  def observe_readiness(%__MODULE__{}, _observed), do: {:error, :invalid_readiness_observation}
+
   defp reduce_outcome(run, %{version: 1, status: :succeeded}, verification), do: advance(run, verification)
 
   defp reduce_outcome(run, %{version: 1, status: :retryable}, _verification) do
@@ -244,6 +337,18 @@ defmodule SymphonyElixir.InternalWorkflow do
 
   defp reduce_outcome(run, _outcome, _verification), do: parked(run, :invalid_outcome)
 
+  defp advance(%{phase: :understanding, requirements_revision: req} = run, {:understanding, req, ref}) do
+    if reference?(ref) do
+      dispatch(%{run | understanding_ref: ref}, :investigation)
+    else
+      parked(run, :unverified_phase)
+    end
+  end
+
+  defp advance(%{phase: :investigation, requirements_revision: req} = run, {:investigation, req, ref}) do
+    if reference?(ref), do: dispatch(%{run | investigation_ref: ref}, :planning), else: parked(run, :unverified_phase)
+  end
+
   defp advance(%{phase: :planning, requirements_revision: req} = run, {:planning, req, plan_ref, criteria}) do
     if reference?(plan_ref) and criteria?(criteria) do
       dispatch(%{run | plan_ref: plan_ref, criteria: criteria}, :implementation)
@@ -252,9 +357,9 @@ defmodule SymphonyElixir.InternalWorkflow do
     end
   end
 
-  defp advance(%{phase: :implementation, requirements_revision: req} = run, {:implementation, req, %{ref: ref, revision: revision}}) do
-    if reference?(ref) and reference?(revision) do
-      dispatch(%{run | artifact: %{ref: ref, revision: revision}}, :validation)
+  defp advance(%{phase: :implementation, requirements_revision: req} = run, {:implementation, req, artifact}) do
+    if valid_artifact?(run, artifact) do
+      dispatch(%{run | artifact: Map.take(artifact, [:ref, :revision, :heads])}, :validation)
     else
       parked(run, :unverified_phase)
     end
@@ -283,7 +388,15 @@ defmodule SymphonyElixir.InternalWorkflow do
          {:review, req, work, {:approved, ref}}
        ) do
     if reference?(ref) do
-      parked(%{run | phase: :human_review, review_ref: ref}, :human_review)
+      after_review(%{run | review_ref: ref})
+    else
+      parked(run, :unverified_phase)
+    end
+  end
+
+  defp advance(%{phase: :demo, requirements_revision: req, artifact: %{revision: revision}} = run, {:demo, req, revision, ref}) do
+    if reference?(ref) do
+      parked(%{run | phase: :human_review, demo_ref: ref}, :human_review)
     else
       parked(run, :unverified_phase)
     end
@@ -298,6 +411,9 @@ defmodule SymphonyElixir.InternalWorkflow do
       true -> parked(%{run | phase: :human_review, evidence: evidence}, :human_review)
     end
   end
+
+  defp after_review(%{owner_id: nil} = run), do: parked(%{run | phase: :human_review}, :human_review)
+  defp after_review(run), do: dispatch(run, :demo)
 
   defp correct(
          %{phase: :review, requirements_revision: req, artifact: %{revision: work} = artifact} = run,
@@ -318,14 +434,23 @@ defmodule SymphonyElixir.InternalWorkflow do
 
   defp correct(run, _verification), do: parked(run, :unverified_phase)
 
+  defp resume_at_revisions(%{phase: phase}, _requirements, _workspace)
+       when phase in [:code_complete, :review_monitoring, :ready_for_test],
+       do: {:error, :human_review_required}
+
   defp resume_at_revisions(%{requirements_revision: previous} = run, requirements, _workspace) when previous != requirements do
     {:ok,
      %{
        run
        | requirements_revision: requirements,
-         phase: :planning,
+         phase: first_phase(run),
          status: :ready,
          plan_ref: nil,
+         understanding_ref: nil,
+         investigation_ref: nil,
+         demo_ref: nil,
+         publication: nil,
+         qa_ref: nil,
          artifact: nil,
          correction: nil,
          review_ref: nil,
@@ -339,17 +464,50 @@ defmodule SymphonyElixir.InternalWorkflow do
 
   defp resume_at_revisions(%{artifact: %{}}, _requirements, nil), do: {:error, :invalid_revisions}
 
+  defp resume_at_revisions(%{artifact: %{revision: previous}, owner_id: owner}, _requirements, workspace)
+       when is_binary(owner) and previous != workspace,
+       do: {:error, :invalid_revisions}
+
   defp resume_at_revisions(%{artifact: %{revision: previous}} = run, _requirements, workspace) when previous != workspace do
     {:ok, clear_artifact(%{run | phase: :implementation, status: :ready, retries: 0})}
   end
 
   defp resume_at_revisions(%{phase: :human_review}, _requirements, _workspace), do: {:error, :human_review_required}
+
   defp resume_at_revisions(run, _requirements, _workspace), do: {:ok, %{run | status: :ready}}
 
   defp dispatch(run, next), do: {:ok, %{run | phase: next, status: :ready, active_attempt: nil, retries: 0}, :dispatch}
   defp parked(run, reason), do: {:ok, hold(run, reason), {:park, reason}}
   defp hold(run, reason), do: %{run | status: {:parked, reason}, active_attempt: nil}
   defp clear_artifact(run), do: %{run | artifact: nil, review_ref: nil, engineering_report: nil, evidence: %{}}
+
+  defp first_phase(%{owner_id: nil}), do: :planning
+  defp first_phase(_run), do: :understanding
+
+  defp lifecycle_policy?(%{owner_id: nil, source_revision: nil}), do: true
+
+  defp lifecycle_policy?(%{owner_id: owner, source_revision: source, independent_review: true}),
+    do: reference?(owner) and reference?(source)
+
+  defp lifecycle_policy?(_run), do: false
+
+  defp valid_artifact?(run, %{ref: ref, revision: revision} = artifact) do
+    reference?(ref) and reference?(revision) and (is_nil(run.owner_id) or valid_heads?(Map.get(artifact, :heads)))
+  end
+
+  defp valid_artifact?(_run, _artifact), do: false
+
+  defp valid_heads?(heads) when is_map(heads) and map_size(heads) in 1..16 do
+    Enum.all?(heads, fn
+      {repo, %{base: base, head: head} = entry} when map_size(entry) == 2 ->
+        reference?(repo) and reference?(base) and reference?(head)
+
+      _entry ->
+        false
+    end)
+  end
+
+  defp valid_heads?(_heads), do: false
 
   defp engineering_policy?(nil, _revision), do: true
   defp engineering_policy?(policy, revision), do: EngineeringPolicy.pinned?(policy, revision)

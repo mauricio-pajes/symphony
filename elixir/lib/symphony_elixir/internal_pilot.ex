@@ -12,6 +12,7 @@ defmodule SymphonyElixir.InternalPilot do
   alias SymphonyElixir.AgentProfiles.{Availability, Profile}
   alias SymphonyElixir.AgentRouter.Request
   alias SymphonyElixir.{EngineeringPolicy, InternalAdmission, InternalDispatch, InternalWorkflow, Tracker}
+  alias SymphonyElixir.InternalCheckpoint
   alias SymphonyElixir.InternalContainerWorker, as: Worker
   alias SymphonyElixir.InternalPilotInventory, as: Inventory
   alias SymphonyElixir.InternalPilotProviders, as: Providers
@@ -39,10 +40,13 @@ defmodule SymphonyElixir.InternalPilot do
   ]
   @transition_observation_window_ms 20_000
   @phase_specs %{
+    understanding: {:codex, :research, "test ! -e result.txt"},
+    investigation: {:codex, :research, "test ! -e result.txt"},
     planning: {:gemini, :research, "test ! -e result.txt"},
     implementation: {:codex, :implement, "printf 'fixture-response\\n' > result.txt"},
     validation: {:codex, :test, "test \"$(cat result.txt)\" = fixture-response"},
-    review: {:claude, :review, "test \"$(cat result.txt)\" = fixture-response"}
+    review: {:claude, :review, "test \"$(cat result.txt)\" = fixture-response"},
+    demo: {:gemini, :test, "test \"$(cat result.txt)\" = fixture-response"}
   }
 
   defstruct [
@@ -71,6 +75,7 @@ defmodule SymphonyElixir.InternalPilot do
     :queue_since,
     :provider_retry,
     :transition_observation_until,
+    :recoverable,
     provider_retries: %{},
     history: %{}
   ]
@@ -81,7 +86,8 @@ defmodule SymphonyElixir.InternalPilot do
   def validate(%{agent: %{internal_pilot: nil}}), do: :ok
 
   def validate(%{agent: %{internal_pilot: pilot}, tracker: tracker, workspace: workspace, worker: worker}) do
-    with mode when mode in ["fixture", "codex", "multi_agent", "api_demo", "queue"] <- Map.get(pilot, "implementation", "fixture"),
+    with mode when mode in ["fixture", "recoverable_fixture", "codex", "multi_agent", "api_demo", "queue"] <-
+           Map.get(pilot, "implementation", "fixture"),
          true <- configured_runners?(mode, Map.fetch(pilot, "demo_runner"), Map.fetch(pilot, "frontend_runner")),
          {:ok, _since} <- queue_since(mode, Map.get(pilot, "queue_since")),
          settings = Map.drop(pilot, ["implementation", "demo_runner", "frontend_runner", "queue_since", "in_progress_state_id"]),
@@ -97,6 +103,7 @@ defmodule SymphonyElixir.InternalPilot do
          true <- is_binary(image) and Regex.match?(~r/\Asha256:[a-f0-9]{64}\z/, image),
          true <- tracker.kind == "linear" and is_binary(tracker.project_slug) and tracker.project_slug != "",
          true <- allowed_endpoint?(tracker.endpoint) and worker.ssh_hosts == [] and absolute?(workspace.root),
+         true <- mode != "recoverable_fixture" or tracker.endpoint != "https://api.linear.app/graphql",
          true <- Enum.any?(tracker.active_states, &start_state?/1),
          true <- @review not in (tracker.active_states ++ tracker.terminal_states) do
       :ok
@@ -132,6 +139,7 @@ defmodule SymphonyElixir.InternalPilot do
         workspace: if(scope.issue_id, do: Path.join(root, "pilot@" <> scope.issue_id), else: root),
         image: settings["image"],
         mode: pilot_mode(settings["implementation"]),
+        recoverable: settings["implementation"] == "recoverable_fixture",
         demo_runner: settings["demo_runner"],
         frontend_runner: settings["frontend_runner"],
         queue_since: since
@@ -270,10 +278,20 @@ defmodule SymphonyElixir.InternalPilot do
 
   defp recover_at_start(pilot) do
     case InternalAdmission.lookup(pilot.journal, journal_scope(pilot)) do
-      {:ok, nil} -> pilot
-      {:ok, %{status: :review_pending}} -> %{pilot | reason: :pilot_review_transition_unconfirmed}
-      {:ok, _previous} -> stop(pilot, :pilot_parked_after_restart)
-      {:error, _reason} -> %{pilot | reason: :pilot_journal_unavailable}
+      {:ok, nil} ->
+        pilot
+
+      {:ok, %{status: :ready, lease: nil, checkpoint: _}} when pilot.recoverable ->
+        %{pilot | reason: :pilot_restore_pending}
+
+      {:ok, %{status: :review_pending}} ->
+        %{pilot | reason: :pilot_review_transition_unconfirmed}
+
+      {:ok, _previous} ->
+        stop(pilot, :pilot_parked_after_restart)
+
+      {:error, _reason} ->
+        %{pilot | reason: :pilot_journal_unavailable}
     end
   end
 
@@ -479,6 +497,22 @@ defmodule SymphonyElixir.InternalPilot do
     observe_start(%{pilot | item: item}, item, supervisor)
   end
 
+  defp observe(%{reason: :pilot_restore_pending} = pilot, supervisor, {:ok, item}) do
+    pilot = %{pilot | item: item}
+    scope = journal_scope(pilot)
+
+    with true <- eligible?(pilot, item),
+         {:ok, %{status: :ready, lease: nil} = record} <- InternalAdmission.lookup(pilot.journal, scope),
+         {:ok, observation} <- checkpoint_observation(pilot, item),
+         {:ok, run} <- InternalCheckpoint.restore(record, observation),
+         :ok <- InternalAdmission.resume(pilot.journal, scope, {run.run_id, run.generation}) do
+      log(pilot, "restored phase=#{run.phase} generation=#{run.generation}")
+      launch_phase(%{pilot | run: run, source: source(item), reason: nil}, supervisor)
+    else
+      _unconfirmed -> stop(pilot, :pilot_checkpoint_unconfirmed)
+    end
+  end
+
   defp observe(pilot, supervisor, {:ok, item}) do
     pilot = %{pilot | item: item}
 
@@ -532,7 +566,6 @@ defmodule SymphonyElixir.InternalPilot do
          :ok <- File.mkdir(pilot.workspace),
          :ok <- seed_workspace(pilot),
          {:ok, workspace_id} <- Worker.workspace_id(pilot.worker, pilot.workspace),
-         :ok <- InternalAdmission.admit(pilot.journal, scope, run_id, workspace_id),
          {:ok, run} <-
            InternalWorkflow.new(%{
              run_id: run_id,
@@ -541,8 +574,12 @@ defmodule SymphonyElixir.InternalPilot do
              requirements_revision: digest(requirements),
              policy_revision: policy_revision,
              engineering_policy: policy,
-             independent_review: pilot.mode != :codex
-           }) do
+             independent_review: pilot.mode != :codex,
+             owner_id: if(pilot.recoverable, do: "fixture-owner"),
+             source_revision: if(pilot.recoverable, do: source_revision(item))
+           }),
+         {:ok, checkpoint} <- InternalCheckpoint.encode(run),
+         :ok <- InternalAdmission.admit(pilot.journal, scope, run_id, workspace_id, checkpoint) do
       log(pilot, "read simulated Jira requirements key=#{jira_key(pilot.mode)}")
       begin_work(%{pilot | run: run, source: source(item)}, supervisor)
     else
@@ -697,6 +734,15 @@ defmodule SymphonyElixir.InternalPilot do
 
   defp confirm_review_record(_pilot, _scope, _record), do: :ok
 
+  defp verify_review_observation(%{recoverable: true} = pilot, record) do
+    with {:ok, observation} <- checkpoint_observation(pilot, pilot.item),
+         {:ok, %{demo_ref: demo}} when is_binary(demo) <- InternalCheckpoint.restore(record, observation) do
+      :ok
+    else
+      _unconfirmed -> {:error, :pilot_review_evidence_unconfirmed}
+    end
+  end
+
   defp verify_review_observation(%{mode: :fixture}, _record), do: :ok
 
   defp verify_review_observation(pilot, %{status: status}) when status in [:review_pending, :human_review] do
@@ -745,6 +791,10 @@ defmodule SymphonyElixir.InternalPilot do
   defp verify(%{mode: mode, run: %{phase: :planning, requirements_revision: revision}}),
     do: {:planning, revision, "jira:" <> jira_key(mode), [criterion(mode)]}
 
+  defp verify(%{recoverable: true, run: %{phase: phase, requirements_revision: revision}})
+       when phase in [:understanding, :investigation],
+       do: {phase, revision, "fixture:" <> Atom.to_string(phase)}
+
   defp verify(%{mode: mode, workspace: workspace} = pilot) when mode in [:codex | @independent_modes] do
     case Repository.artifact(workspace, mode) do
       {:ok, artifact} -> verify_repository(pilot, artifact)
@@ -776,13 +826,62 @@ defmodule SymphonyElixir.InternalPilot do
   defp verify_repository(_pilot, _artifact), do: nil
 
   defp verify_artifact(%{phase: :implementation, requirements_revision: requirements}, revision),
-    do: {:implementation, requirements, %{ref: "result.txt", revision: revision}}
+    do: {:implementation, requirements, fixture_artifact(revision)}
+
+  defp verify_artifact(%{phase: :validation, owner_id: owner, requirements_revision: requirements}, revision) when is_binary(owner),
+    do: {:validation, requirements, revision, %{@criteria => "fixture-native-check"}}
 
   defp verify_artifact(%{phase: :validation} = run, revision),
     do: verify_validation(run, revision, "result.txt", @criteria, "fixture-content-check")
 
   defp verify_artifact(%{phase: :review, requirements_revision: requirements}, revision),
     do: {:review, requirements, revision, {:approved, "fixture-independent-review"}}
+
+  defp verify_artifact(%{phase: :demo, requirements_revision: requirements}, revision),
+    do: {:demo, requirements, revision, "fixture:verified-response"}
+
+  defp checkpoint_observation(pilot, item) do
+    with {:ok, workspace_id} <- Worker.workspace_id(pilot.worker, pilot.workspace),
+         {:ok, %{description: requirements}} <- fetch_jira(item.issue.description, pilot.mode),
+         {:ok, policy} <- engineering_policy(pilot.mode),
+         {_repository, policy_revision} <- EngineeringPolicy.identity(policy),
+         {:ok, artifact} <- observed_fixture_artifact(pilot.workspace) do
+      {:ok,
+       %{
+         workspace_id: workspace_id,
+         source_revision: source_revision(item),
+         owner_id: "fixture-owner",
+         requirements_revision: digest(requirements),
+         policy_revision: policy_revision,
+         artifact: artifact
+       }}
+    end
+  end
+
+  defp observed_fixture_artifact(workspace) do
+    case File.ls(workspace) do
+      {:ok, []} -> {:ok, nil}
+      {:ok, ["result.txt"]} -> read_fixture_artifact(workspace)
+      _unexpected -> {:error, :pilot_artifact_unconfirmed}
+    end
+  end
+
+  defp read_fixture_artifact(workspace) do
+    path = Path.join(workspace, "result.txt")
+
+    with {:ok, %File.Stat{type: :regular, links: 1, size: size}} when size == byte_size(@expected) <- File.lstat(path),
+         {:ok, @expected} <- File.read(path) do
+      {:ok, fixture_artifact(digest(@expected))}
+    else
+      _changed -> {:error, :pilot_artifact_unconfirmed}
+    end
+  end
+
+  defp fixture_artifact(revision) do
+    %{ref: "result.txt", revision: revision, heads: %{fixture_repository(:fixture) => %{base: digest(""), head: revision}}}
+  end
+
+  defp source_revision(item), do: digest(Jason.encode!([item.team_id, item.issue.title, item.issue.description]))
 
   defp verify_validation(run, revision, path, criterion, check_ref) do
     # Dispatch invokes this verifier only after the fixed validation command
@@ -829,8 +928,26 @@ defmodule SymphonyElixir.InternalPilot do
       account_slots: %{{provider, alias_name} => %{running: 0, limit: 1}}
     }
 
-    %{request: request, profiles: [profile], availability: availability, command_for: fn _target -> {:ok, command} end}
+    command_for = fn _target -> {:ok, command} end
+    routing = %{request: request, profiles: [profile], availability: availability, command_for: command_for}
+    native_routing(pilot, routing)
   end
+
+  defp native_routing(%{recoverable: true, run: %{phase: :validation}, image: image}, routing) do
+    {_provider, _capability, script} = @phase_specs.validation
+
+    registry = %{
+      "repository" => fixture_repository(:fixture),
+      "image" => image,
+      "scratch" => false,
+      "verification" => "file-sha256",
+      "checks" => %{"fixture-regression" => [["/bin/sh", "-ec", script]]}
+    }
+
+    Map.put(routing, :native_validation, %{changed_paths: ["result.txt"], registry: registry})
+  end
+
+  defp native_routing(_pilot, routing), do: routing
 
   defp profile_model(mode, :planning) when mode in @independent_modes, do: Providers.gemini_model()
   defp profile_model(mode, :review) when mode in @independent_modes, do: "claude"
