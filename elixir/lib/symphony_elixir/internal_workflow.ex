@@ -34,6 +34,7 @@ defmodule SymphonyElixir.InternalWorkflow do
     :demo_ref,
     :publication,
     :qa_ref,
+    :qa_feedback,
     phase: :planning,
     status: :ready,
     independent_review: false,
@@ -120,6 +121,7 @@ defmodule SymphonyElixir.InternalWorkflow do
           demo_ref: String.t() | nil,
           publication: map() | nil,
           qa_ref: String.t() | nil,
+          qa_feedback: map() | nil,
           phase: phase(),
           status: :ready | :running | {:parked, hold_reason()},
           independent_review: boolean(),
@@ -278,7 +280,7 @@ defmodule SymphonyElixir.InternalWorkflow do
   @doc "Stages an owner-approved publication intent. The host authenticates the actor and observes the current package."
   @spec approve_review(t(), map(), map()) :: {:ok, t()} | {:error, :invalid_review_approval}
   def approve_review(
-        %__MODULE__{phase: :human_review, status: {:parked, :human_review}, owner_id: owner} = run,
+        %__MODULE__{phase: :human_review, status: {:parked, :human_review}, owner_id: owner, qa_feedback: nil} = run,
         %{actor: owner, binding: binding, ref: ref},
         binding
       )
@@ -294,10 +296,30 @@ defmodule SymphonyElixir.InternalWorkflow do
 
   def approve_review(%__MODULE__{}, _approval, _observed), do: {:error, :invalid_review_approval}
 
+  @doc "Records one immutable QA report for the authenticated owner and reviewed package."
+  @spec record_qa_feedback(t(), map()) :: {:ok, t()} | {:error, :invalid_qa_feedback}
+  def record_qa_feedback(%__MODULE__{} = run, %{actor: actor, binding: binding, text: text} = feedback) do
+    with true <- run.phase in [:human_review, :code_complete, :review_monitoring, :ready_for_test],
+         true <- is_binary(actor) and actor == run.owner_id and is_map(binding),
+         true <- binding == review_binding(run),
+         true <- valid_feedback_text?(text),
+         true <- is_nil(run.qa_feedback) or run.qa_feedback == feedback do
+      {:ok, %{run | qa_feedback: feedback}}
+    else
+      false -> {:error, :invalid_qa_feedback}
+    end
+  end
+
+  def record_qa_feedback(%__MODULE__{}, _feedback), do: {:error, :invalid_qa_feedback}
+
+  defp valid_feedback_text?(text) do
+    is_binary(text) and byte_size(text) in 1..4096 and String.valid?(text) and String.trim(text) != ""
+  end
+
   @doc "Confirms published review targets and the QA list after authoritative readback."
   @spec observe_publication(t(), map()) :: {:ok, t()} | {:error, :invalid_publication_observation}
   def observe_publication(
-        %__MODULE__{phase: :code_complete, publication: %{id: id, binding: binding}} = run,
+        %__MODULE__{phase: :code_complete, publication: %{id: id, binding: binding}, qa_feedback: nil} = run,
         %{id: id, binding: binding, review_refs: refs, qa_ref: qa_ref}
       ) do
     if reference?(qa_ref) and verified_criteria?(Map.keys(binding.heads), refs) do
@@ -313,7 +335,7 @@ defmodule SymphonyElixir.InternalWorkflow do
   @doc "Records readiness only after the host verifies all four review and environment conditions."
   @spec observe_readiness(t(), map()) :: {:ok, t()} | {:error, :invalid_readiness_observation}
   def observe_readiness(
-        %__MODULE__{phase: :review_monitoring, publication: %{id: id, binding: binding}} = run,
+        %__MODULE__{phase: :review_monitoring, publication: %{id: id, binding: binding}, qa_feedback: nil} = run,
         %{id: id, binding: binding, approvals: true, checks: true, threads: true, environment: true}
       ),
       do: {:ok, hold(%{run | phase: :ready_for_test}, :ready_for_test)}
@@ -451,6 +473,7 @@ defmodule SymphonyElixir.InternalWorkflow do
          demo_ref: nil,
          publication: nil,
          qa_ref: nil,
+         qa_feedback: nil,
          artifact: nil,
          correction: nil,
          review_ref: nil,

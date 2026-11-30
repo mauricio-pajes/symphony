@@ -8,6 +8,7 @@ defmodule SymphonyElixir.Orchestrator do
   import Bitwise, only: [<<<: 2]
 
   alias SymphonyElixir.{AgentRunner, Config, InternalPilot, StatusDashboard, Tracker, Workspace}
+  alias SymphonyElixir.OperatorIntake
   alias SymphonyElixir.Tracker.Issue
 
   @continuation_retry_delay_ms 1_000
@@ -34,6 +35,7 @@ defmodule SymphonyElixir.Orchestrator do
       :tick_timer_ref,
       :tick_token,
       :internal_pilot,
+      :operator_enabled,
       task_supervisor: SymphonyElixir.TaskSupervisor,
       running: %{},
       completed: MapSet.new(),
@@ -66,6 +68,7 @@ defmodule SymphonyElixir.Orchestrator do
         tick_timer_ref: nil,
         tick_token: nil,
         internal_pilot: pilot,
+        operator_enabled: is_map(config.agent.operator),
         task_supervisor: Keyword.get(opts, :task_supervisor, SymphonyElixir.TaskSupervisor),
         codex_totals: @empty_codex_totals,
         codex_rate_limits: nil
@@ -285,6 +288,8 @@ defmodule SymphonyElixir.Orchestrator do
   defp maybe_dispatch(%State{internal_pilot: %InternalPilot{} = pilot} = state) do
     put_internal_pilot(state, InternalPilot.poll(pilot, Config.settings!(), state.task_supervisor))
   end
+
+  defp maybe_dispatch(%State{operator_enabled: true} = state), do: state
 
   defp maybe_dispatch(%State{} = state) do
     state =
@@ -1448,6 +1453,20 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   @impl true
+  def handle_call({:operator, proof, peer, deadline, command}, _from, state) do
+    reply =
+      with true <- state.operator_enabled and System.monotonic_time(:millisecond) < deadline,
+           {:ok, config} <- Config.settings(),
+           profile when is_map(profile) <- config.agent.operator,
+           true <- SymphonyElixir.OperatorAccess.authorized?(profile, peer, proof) do
+        operator_request(state.internal_pilot, config, command)
+      else
+        _denied -> {:error, :operator_unauthorized}
+      end
+
+    {:reply, reply, state}
+  end
+
   def handle_call(:snapshot, _from, state) do
     state = refresh_runtime_config(state)
     now = DateTime.utc_now()
@@ -1541,6 +1560,36 @@ defmodule SymphonyElixir.Orchestrator do
        requested_at: DateTime.utc_now(),
        operations: ["poll", "reconcile"]
      }, state}
+  end
+
+  defp operator_request(_pilot, config, %{"action" => "register", "reference" => reference} = command)
+       when is_binary(reference) and byte_size(reference) in 1..1024 do
+    OperatorIntake.register(config, reference, command["text"])
+  end
+
+  defp operator_request(pilot, config, %{"action" => action, "issue" => id} = command) when action in ["status", "approve", "qa"] do
+    with true <- SymphonyElixir.OperatorAccess.uuid?(id),
+         {:ok, issue} <- OperatorIntake.status(config, id) do
+      operator_issue(pilot, action, id, command, issue)
+    else
+      false -> {:error, :invalid_operator_command}
+      error -> error
+    end
+  end
+
+  defp operator_request(_pilot, _config, _command), do: {:error, :invalid_operator_command}
+
+  defp operator_issue(pilot, action, id, command, issue) do
+    case InternalPilot.operator(pilot, id, action, command) do
+      {:ok, workflow} ->
+        {:ok, Map.merge(issue, workflow)}
+
+      {:error, reason} when action == "status" and reason in [:operator_review_unbound, :review_package_unconfirmed] ->
+        {:ok, issue}
+
+      error ->
+        error
+    end
   end
 
   defp blocked_issue_state(%{issue: %Issue{state: state}}), do: state

@@ -18,6 +18,18 @@ defmodule SymphonyElixir.CLI do
         }
 
   @spec main([String.t()]) :: no_return()
+  def main(["operator" | args]) do
+    case SymphonyElixir.OperatorCLI.run(args) do
+      {:ok, result} ->
+        IO.puts(Jason.encode!(result))
+        System.halt(0)
+
+      {:error, message} ->
+        IO.puts(:stderr, message)
+        System.halt(1)
+    end
+  end
+
   def main(args) do
     main(args, fn -> Application.ensure_all_started(:symphony_elixir) end)
   end

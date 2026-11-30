@@ -117,8 +117,9 @@ defmodule SymphonyElixir.Config do
   @spec validate_settings(Schema.t()) :: :ok | {:error, term()}
   def validate_settings(settings) do
     with :ok <- validate_tracker(settings.tracker),
-         :ok <- SymphonyElixir.AgentRouting.validate_settings(settings) do
-      SymphonyElixir.InternalPilot.validate(settings)
+         :ok <- SymphonyElixir.AgentRouting.validate_settings(settings),
+         :ok <- SymphonyElixir.InternalPilot.validate(settings) do
+      SymphonyElixir.OperatorAccess.validate(settings)
     end
   end
 

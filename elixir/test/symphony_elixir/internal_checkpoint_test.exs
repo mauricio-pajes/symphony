@@ -67,8 +67,25 @@ defmodule SymphonyElixir.InternalCheckpointTest do
     readiness = %{id: publication.id, binding: binding, approvals: true, checks: true, threads: true, environment: true}
     assert {:ok, ready} = InternalCheckpoint.transition(reopened, @scope, observed, {:ready_for_test, readiness})
     assert ready.phase == :ready_for_test
+    feedback = %{actor: "owner", binding: binding, text: "Observe QA retry"}
+    assert {:ok, ready} = InternalCheckpoint.transition(reopened, @scope, observed, {:qa, feedback})
+    assert ready.qa_feedback == feedback
     assert {:ok, record} = InternalAdmission.lookup(reopened, @scope)
     assert {:ok, ^ready} = InternalCheckpoint.restore(record, observed)
+  end
+
+  test "accepts one current QA report and requires reconciliation before approval" do
+    run = review_ready()
+    binding = InternalWorkflow.review_binding(run)
+    feedback = %{actor: "owner", binding: binding, text: "Exercise rollback"}
+    assert {:error, :invalid_qa_feedback} = InternalWorkflow.record_qa_feedback(run, %{})
+    assert {:error, :invalid_qa_feedback} = InternalWorkflow.record_qa_feedback(run, %{feedback | actor: "agent"})
+    assert {:error, :invalid_qa_feedback} = InternalWorkflow.record_qa_feedback(run, %{feedback | text: " "})
+    assert {:ok, held} = InternalWorkflow.record_qa_feedback(run, feedback)
+    assert {:ok, ^held} = InternalWorkflow.record_qa_feedback(held, feedback)
+    assert {:error, :invalid_qa_feedback} = InternalWorkflow.record_qa_feedback(held, %{feedback | text: "Other result"})
+    approval = %{actor: "owner", binding: binding, ref: "decision"}
+    assert {:error, :invalid_review_approval} = InternalWorkflow.approve_review(held, approval, binding)
   end
 
   test "enforces actor, package, publication, approvals and readiness independently" do

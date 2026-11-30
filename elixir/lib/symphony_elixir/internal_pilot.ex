@@ -82,6 +82,63 @@ defmodule SymphonyElixir.InternalPilot do
 
   @type t :: %__MODULE__{}
 
+  @doc "Handles owner commands through the journal-owning daemon after a fresh local observation."
+  @spec operator(t() | nil, String.t(), String.t(), map()) :: {:ok, map()} | {:error, atom()}
+  def operator(%__MODULE__{recoverable: true, scope: %{issue_id: id}, run: %{phase: phase}}, id, "status", _params)
+      when phase in [:understanding, :investigation, :planning, :implementation, :validation, :review, :demo],
+      do: {:ok, %{phase: phase}}
+
+  def operator(%__MODULE__{recoverable: true, scope: %{issue_id: id}} = pilot, id, action, params) do
+    scope = journal_scope(pilot)
+
+    with {:ok, item} <- Linear.read(pilot.scope),
+         true <- item.state_id == pilot.scope.review_id,
+         {:ok, %{status: :human_review} = record} <- InternalAdmission.lookup(pilot.journal, scope),
+         {:ok, observed} <- checkpoint_observation(pilot, item),
+         {:ok, run} <- InternalCheckpoint.restore(record, observed),
+         binding when not is_nil(binding) <- InternalWorkflow.review_binding(run) do
+      approval_id = approval_id(binding)
+      operator_action(action, params, run, binding, approval_id, {pilot.journal, scope, observed})
+    else
+      _stale_or_early -> {:error, :review_package_unconfirmed}
+    end
+  end
+
+  def operator(_pilot, _id, _action, _params), do: {:error, :operator_review_unbound}
+
+  defp operator_action("status", _params, run, _binding, id, _target), do: {:ok, operator_summary(run, id)}
+
+  defp operator_action("approve", %{"package" => id}, %{phase: :code_complete} = run, _binding, id, _target),
+    do: {:ok, operator_summary(run, id)}
+
+  defp operator_action("approve", %{"package" => id}, run, binding, id, {journal, scope, observed}) do
+    approval = %{actor: run.owner_id, binding: binding, ref: "operator:" <> id}
+
+    with {:ok, next} <- InternalCheckpoint.transition(journal, scope, observed, {:approve, approval, binding}) do
+      {:ok, operator_summary(next, id)}
+    end
+  end
+
+  defp operator_action("qa", %{"package" => id, "text" => text}, run, binding, id, {journal, scope, observed}) do
+    feedback = %{actor: run.owner_id, binding: binding, text: text}
+
+    with {:ok, next} <- InternalCheckpoint.transition(journal, scope, observed, {:qa, feedback}) do
+      {:ok, operator_summary(next, id)}
+    end
+  end
+
+  defp operator_action(_action, _params, _run, _binding, _id, _target), do: {:error, :stale_operator_package}
+
+  defp operator_summary(run, id) do
+    %{phase: run.phase, package: id, feedback_pending: not is_nil(run.qa_feedback), publication_pending: run.phase == :code_complete, candidate: run.artifact.heads, demo: run.demo_ref}
+  end
+
+  defp approval_id(binding) do
+    heads = binding.heads |> Enum.sort() |> Enum.map(fn {repo, %{base: base, head: head}} -> [repo, base, head] end)
+    fields = binding |> Map.delete(:heads) |> Enum.sort() |> Enum.map(fn {key, value} -> [key, value] end)
+    digest(Jason.encode!([fields, heads]))
+  end
+
   @spec validate(map()) :: :ok | {:error, term()}
   def validate(%{agent: %{internal_pilot: nil}}), do: :ok
 

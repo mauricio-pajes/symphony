@@ -23,4 +23,27 @@ The first increment recognizes links from one configured origin. If it finds mor
 
 Each attempt can read the current ticket version. The analysis records which requirements it used. Comments and links are treated as data, and the configured credentials stay with the host. Tests verify origin, project scope, redirect handling, and preservation of the Linear identity. A pilot with an agreed scope will verify corporate approval and live accounts.
 
+## Operator intake and decisions
+
+Expose a separate loopback-only command endpoint behind a host-owned key
+file. The CLI passes an identifier and an explicit command. Status and
+approval evidence come from fresh host observations. A browser origin or
+foreign network peer cannot invoke the endpoint. Maintain one scheduler
+for each private profile directory.
+
+Resolve the Jira key against the configured origin and verify the stable
+issue ID and project. Before creating in Linear, verify the configured
+viewer, workspace, project, team and allowed intake state. Derive the
+Linear creation UUID from the destination tuple and the immutable Jira
+identity. That UUID reconciles repeat commands and uncertain responses.
+Read back the scoped issue before reporting success. An existing exact
+Jira link can be adopted within that scope. Ambiguous or moved issues
+require operator reconciliation. Store additional context locally with
+the observed Jira revision and refuse silent replacement.
+
+The intake endpoint runs with dispatch disabled for real tracker profiles.
+The local recoverable fixture tests actual dispatch and binds decisions to
+the current package, owner and generation. Operational project admission,
+publication and consumption of QA reports require their separate adapters.
+
 [Design](personal-symphony-design.md) · [Roadmap](personal-symphony-roadmap.md) · [Internal workflow](adr-0003-internal-workflow.md)

@@ -37,6 +37,9 @@ defmodule SymphonyElixir.MixProject do
           SymphonyElixir.InternalPilotProviders,
           SymphonyElixir.InternalPilotRepository,
           SymphonyElixir.Linear.InternalPilot,
+          # Exercised by the built CLI and loopback tracker in test/support/operator_pilot.py.
+          SymphonyElixir.OperatorCLI,
+          SymphonyElixir.OperatorIntake,
           SymphonyElixir.StatusDashboard,
           SymphonyElixir.LogFile,
           SymphonyElixir.Workspace,
@@ -46,6 +49,7 @@ defmodule SymphonyElixir.MixProject do
           SymphonyElixirWeb.ErrorJSON,
           SymphonyElixirWeb.Layouts,
           SymphonyElixirWeb.ObservabilityApiController,
+          SymphonyElixirWeb.OperatorController,
           SymphonyElixirWeb.Presenter,
           SymphonyElixirWeb.StaticAssetController,
           SymphonyElixirWeb.StaticAssets,

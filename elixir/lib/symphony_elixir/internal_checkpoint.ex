@@ -18,7 +18,7 @@ defmodule SymphonyElixir.InternalCheckpoint do
           policy_revision: String.t(),
           artifact: InternalWorkflow.artifact() | nil
         }
-  @type event :: {:approve, map(), map()} | {:published, map()} | {:ready_for_test, map()}
+  @type event :: {:approve, map(), map()} | {:published, map()} | {:ready_for_test, map()} | {:qa, map()}
 
   @doc "Encodes inactive recoverable runs. Earlier workflows keep their existing journal records."
   @spec encode(InternalWorkflow.t()) :: {:ok, String.t() | nil} | {:error, :invalid_checkpoint}
@@ -65,6 +65,7 @@ defmodule SymphonyElixir.InternalCheckpoint do
   defp apply_event(run, {:approve, approval, binding}), do: InternalWorkflow.approve_review(run, approval, binding)
   defp apply_event(run, {:published, observation}), do: InternalWorkflow.observe_publication(run, observation)
   defp apply_event(run, {:ready_for_test, observation}), do: InternalWorkflow.observe_readiness(run, observation)
+  defp apply_event(run, {:qa, feedback}), do: InternalWorkflow.record_qa_feedback(run, feedback)
 
   defp decode(checkpoint) do
     Code.ensure_loaded!(InternalWorkflow)
@@ -75,7 +76,7 @@ defmodule SymphonyElixir.InternalCheckpoint do
          {{@version, %InternalWorkflow{owner_id: owner, active_attempt: nil, status: status} = run}, size}
          when is_binary(owner) and status != :running and size == byte_size(bytes) <-
            :erlang.binary_to_term(bytes, [:safe, :used]) do
-      {:ok, run}
+      {:ok, Map.put_new(run, :qa_feedback, nil)}
     else
       _invalid -> :error
     end

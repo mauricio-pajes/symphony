@@ -473,6 +473,51 @@ mode. The image supplies dependencies and local test services.
 Read the [lifecycle and recovery decision](../docs/adr-0003-internal-workflow.md#recoverable-internal-lifecycle)
 for the checkpoint and host adapter contract.
 
+### Codex operator CLI
+
+The opt-in operator endpoint lets a trusted Codex session register a Jira
+reference, read its Linear status, and submit a decision for a displayed
+review package. It accepts a private file-backed key on the loopback
+listener. The daemon resolves authority and reads the current package
+before applying a decision.
+
+```bash
+bin/symphony operator --port 4181 --token-file /private/operator.key register WORK-123
+bin/symphony operator --port 4181 --token-file /private/operator.key status LINEAR_UUID
+bin/symphony operator --port 4181 --token-file /private/operator.key approve LINEAR_UUID PACKAGE
+bin/symphony operator --port 4181 --token-file /private/operator.key qa LINEAR_UUID PACKAGE --body-file /private/qa.md
+```
+
+Use the UUID from registration and the package shown by status. Only run
+approve after the user expressly approves that package. Use a Jira key or
+an exact URL from the configured Jira origin. Optional `--body-file`
+content on register stays in the host's private directory alongside the
+key. It can include further instructions and source links. Source content
+retrieval and QA execution belong to the project adapter.
+
+Configure `agent.operator` in a dedicated workflow with `token_file`,
+`jira_project_id`, `viewer_id`, `workspace_id`, `team_id`, `project_id`
+and `state_id`. Use UUIDs for the Linear identities and the immutable
+Jira project ID for `jira_project_id`. The existing `agent.jira_intake`
+resolves the authorized Jira origin and project key. Use environment
+references for service credentials, and keep the operator key in a
+private directory with mode 0700 and a regular key file with mode 0600.
+The key contains 32 random bytes encoded as 64 lowercase hex characters.
+Set `server.host: 127.0.0.1` and a local port. Restart after enabling the
+operator profile.
+
+A real Linear profile runs in intake-only mode with a non-active Backlog
+or Triage state. A recoverable synthetic pilot on loopback also exercises
+the decision path. After the user's approval, that path records the intent
+for Code Complete. QA feedback is saved for the same package and pauses
+progress through later approval or readiness gates until reconciled.
+Real project admission, publication and QA execution require their own
+trusted adapters.
+
+Run `test/support/operator_pilot.py` with the same binary, socket and image
+arguments as the [synthetic fixture](#isolated-internal-phase-fixture) to
+exercise registration, readback, approvals and QA on a loopback tracker.
+
 ### Minimal workflow example
 
 Minimal example:

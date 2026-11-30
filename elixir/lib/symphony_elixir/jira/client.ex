@@ -45,6 +45,51 @@ defmodule SymphonyElixir.Jira.Client do
     end
   end
 
+  @doc "Resolves a single Jira reference to its stable issue and project IDs without importing ticket text."
+  @spec intake_identity(String.t(), map(), keyword()) :: {:ok, map()} | {:error, term()}
+  def intake_identity(reference, provider, opts \\ []) do
+    request_fun = Keyword.get(opts, :request_fun, &perform_request/5)
+
+    with {:ok, settings} <- settings(%{provider: provider}),
+         {:ok, key} <- intake_key(reference, settings),
+         request_settings = Map.merge(settings, %{follow_redirects: false, operator_intake: true}),
+         {:ok, data} <- request_with_settings("GET", "/rest/api/3/issue/" <> key, %{"fields" => "project,updated"}, nil, request_settings, request_fun) do
+      intake_payload(data, key, settings)
+    end
+  end
+
+  defp intake_key(reference, settings) do
+    reference = String.trim(reference)
+    site = URI.parse(settings.base_url)
+    prefix = String.trim_trailing(site.path || "", "/") <> "/browse/"
+    key = String.upcase(reference)
+
+    key =
+      if Regex.match?(~r/\A[A-Z][A-Z0-9_]*-[0-9]+\z/, key),
+        do: key,
+        else: issue_key_from_url(URI.parse(reference), site, prefix)
+
+    if is_binary(key) and String.starts_with?(key, String.upcase(settings.project_key) <> "-"),
+      do: {:ok, key},
+      else: {:error, :jira_reference_outside_scope}
+  end
+
+  defp intake_payload(
+         %{"id" => id, "key" => key, "fields" => %{"project" => %{"id" => project, "key" => project_key}, "updated" => rev}},
+         key,
+         settings
+       )
+       when is_binary(id) and is_binary(project) and is_binary(rev) do
+    if project_key == String.upcase(settings.project_key) and Regex.match?(~r/\A[0-9]{1,32}\z/, id) and rev != "" do
+      origin = settings.base_url
+      {:ok, %{id: id, key: key, project_id: project, revision: rev, origin: origin, url: origin <> "/browse/" <> key}}
+    else
+      {:error, :jira_identity_unconfirmed}
+    end
+  end
+
+  defp intake_payload(_data, _key, _settings), do: {:error, :jira_identity_unconfirmed}
+
   defp linked_issue_key(description, settings) do
     site = URI.parse(settings.base_url)
     issue_path = String.trim_trailing(site.path || "", "/") <> "/browse/"
@@ -485,6 +530,11 @@ defmodule SymphonyElixir.Jira.Client do
 
       request_opts = if is_nil(body), do: request_opts, else: Keyword.put(request_opts, :json, body)
       request_opts = if settings[:follow_redirects] == false, do: Keyword.put(request_opts, :redirect, false), else: request_opts
+
+      request_opts =
+        if settings[:operator_intake],
+          do: Keyword.merge(request_opts, retry: false, receive_timeout: 5_000, connect_options: [timeout: 3_000]),
+          else: request_opts
 
       case Req.request(request_opts) do
         {:ok, response} -> {:ok, %{status: response.status, body: response.body}}
