@@ -15,8 +15,11 @@ defmodule SymphonyElixir.InternalProject do
   alias SymphonyElixir.EngineeringPolicy
   alias SymphonyElixir.HeadlessAgent
   alias SymphonyElixir.InternalPilotEvidence
+  alias SymphonyElixir.InternalProjectProgress
+  alias SymphonyElixir.InternalReviewVideo
   alias SymphonyElixir.InternalWorkflow
   alias SymphonyElixir.Jira.Client, as: Jira
+  alias SymphonyElixir.Linear.InternalPilot, as: Linear
   alias SymphonyElixir.OperatorIntake
 
   @providers %{
@@ -300,27 +303,68 @@ defmodule SymphonyElixir.InternalProject do
     end
   end
 
+  @spec publish_progress(map()) :: :ok | {:error, :pilot_workpad_unconfirmed}
+  def publish_progress(%{item: item, scope: scope, run: run} = pilot) do
+    with true <- item.state_id == scope.progress_id,
+         description when is_binary(description) <- item.issue.description,
+         {:ok, summary} <- understanding_summary(pilot) do
+      text = InternalProjectProgress.render(description, run.phase, summary)
+
+      if InternalReviewVideo.same_description?(item.issue.description, text) do
+        :ok
+      else
+        write_progress(scope, item, text)
+      end
+    else
+      _unconfirmed -> {:error, :pilot_workpad_unconfirmed}
+    end
+  end
+
+  defp write_progress(scope, item, text) do
+    with {:ok, ^item} <- Linear.read(scope),
+         _response <- Linear.stage_review(scope, text),
+         {:ok, current} <- Linear.read(scope),
+         true <- current.state_id == item.state_id and current.team_id == item.team_id and current.issue.title == item.issue.title,
+         true <- InternalReviewVideo.same_description?(current.issue.description, text) do
+      :ok
+    else
+      _unconfirmed -> {:error, :pilot_workpad_unconfirmed}
+    end
+  end
+
+  defp understanding_summary(%{run: run} = pilot) do
+    with {:ok, evidence} <- fetch(pilot, run, :understanding, run.understanding_ref) do
+      {:ok, if(evidence, do: evidence["summary"])}
+    end
+  end
+
   @spec description(map(), map()) :: {:ok, String.t()} | {:error, :project_demo_unconfirmed}
   def description(pilot, item) do
     data = pilot.demo_evidence || (pilot.proposal && pilot.proposal.data)
 
     with {:ok, profile} <- profile(pilot),
          %{"revision" => revision, "video_url" => video, "video_sha256" => sha, "client" => client, "request_links" => links} <- data,
-         true <- revision == pilot.run.artifact.revision and client == profile["demo_client"],
-         true <- SymphonyElixir.InternalPilotInventory.asset?(video) and Regex.match?(~r/\A[0-9a-f]{64}\z/, sha),
-         true <- is_list(links) and links != [] and Enum.all?(links, &allowed_demo_link?(&1, profile)),
+         true <- valid_demo_evidence?(pilot, profile, revision, video, sha, client, links),
          {:ok, %{"verified" => true, "application_logs" => logs, "diff_summary" => diff, "diff_sha256" => diff_sha, "native_validation" => native}} <-
            invoke(pilot, :verify_demo, %{evidence: data, run: run_input(pilot)}),
-         true <- valid_report_evidence?(logs, diff, diff_sha, native) do
+         true <- valid_report_evidence?(logs, diff, diff_sha, native),
+         {:ok, summary} <- understanding_summary(pilot) do
       checks = profile["criteria"] |> Enum.sort() |> Enum.map_join("\n", fn {_id, text} -> "- [x] " <> text end)
       refs = Enum.map_join(links, "\n", &"- [Base API request; local values shown in the video](#{&1})")
-      original = hd(String.split(item.issue.description, "\n", parts: 2))
 
-      {:ok,
-       "#{original}\n\n## Acceptance criteria\n\n#{checks}\n\n## Changes\n\nCandidate: `#{revision}`. Diff SHA-256: `#{diff_sha}`. The isolated candidate and full diff are retained for owner review.\n\n```text\n#{diff}\n```\n\n## Validation\n\nRepository-native checks passed on the candidate above. Bounded original check output:\n\n```text\n#{native}\n```\n\n#{refs}\n\n## Application logs\n\nOriginal output from the recorded local scenarios. The local HTTP transport dispatches the application's SQS consumer; cloud gateway and queue delivery are outside this local proof.\n\n```json\n#{logs}\n```\n\n## Demo\n\n![Demo (MP4)](#{video})\n"}
+      evidence =
+        "## Acceptance criteria\n\n#{checks}\n\n## Changes\n\nCandidate: `#{revision}`. Diff SHA-256: `#{diff_sha}`. The isolated candidate and full diff are retained for owner review.\n\n```text\n#{diff}\n```\n\n## Validation\n\nRepository-native checks passed on the candidate above. Bounded original check output:\n\n```text\n#{native}\n```\n\n#{refs}\n\n## Application logs\n\nOriginal output from the recorded local scenarios. The local HTTP transport dispatches the application's SQS consumer; cloud gateway and queue delivery are outside this local proof.\n\n```json\n#{logs}\n```\n\n## Demo\n\n![Demo (MP4)](#{video})\n"
+
+      {:ok, InternalProjectProgress.review(item.issue.description, pilot.run.phase, summary, evidence)}
     else
       _invalid -> {:error, :project_demo_unconfirmed}
     end
+  end
+
+  defp valid_demo_evidence?(pilot, profile, revision, video, sha, client, links) do
+    revision == pilot.run.artifact.revision and client == profile["demo_client"] and
+      SymphonyElixir.InternalPilotInventory.asset?(video) and is_binary(sha) and Regex.match?(~r/\A[0-9a-f]{64}\z/, sha) and
+      is_list(links) and links != [] and Enum.all?(links, &allowed_demo_link?(&1, profile))
   end
 
   defp valid_report_evidence?(logs, diff, diff_sha, native) do

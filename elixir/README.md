@@ -1130,6 +1130,13 @@ the existing Linear client, and reads back the exact attachment. Human Review
 requires the same candidate, verified request links and native video asset. The
 inline review intent preserves the reducer checkpoint during crash recovery.
 
+The selected Linear issue shows a managed Symphony workflow section immediately
+below its Jira link. The daemon confirms the checklist before launching each
+phase and includes a bounded excerpt of the verified understanding before
+implementation. The issue stays in In Progress until demo evidence is confirmed
+and Human Review becomes the current phase. Keep operator notes outside the
+managed section.
+
 Use the existing operator intake with a non-active Backlog state to register the
 Jira link and private context. Then configure the selected issue UUID, real
 `jira_intake` (identical in agent and pilot settings), `in_progress_state_id`,

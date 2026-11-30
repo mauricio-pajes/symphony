@@ -21,6 +21,7 @@ defmodule SymphonyElixir.InternalPilot do
   alias SymphonyElixir.InternalPilotProviders, as: Providers
   alias SymphonyElixir.InternalPilotRepository, as: Repository
   alias SymphonyElixir.InternalProject
+  alias SymphonyElixir.InternalProjectProgress
   alias SymphonyElixir.InternalPublication
   alias SymphonyElixir.InternalReadiness
   alias SymphonyElixir.InternalReviewMonitor
@@ -807,6 +808,9 @@ defmodule SymphonyElixir.InternalPilot do
   defp observe(%{effects: %{inline_demos: true}, reason: :pilot_review_transition_unconfirmed} = pilot, _supervisor, {:ok, item}),
     do: publish_inline_review(%{pilot | item: item})
 
+  defp observe(%{reason: :pilot_workpad_unconfirmed} = pilot, supervisor, {:ok, item}),
+    do: observe(%{pilot | reason: nil}, supervisor, {:ok, item})
+
   defp observe(pilot, supervisor, {:ok, item}) do
     pilot = %{pilot | item: item}
 
@@ -836,7 +840,7 @@ defmodule SymphonyElixir.InternalPilot do
 
   defp eligible?(%{mode: :project} = pilot, item) do
     InternalProject.eligible?(pilot, item) and
-      if(pilot.source, do: source(item) == pilot.source, else: start_state?(item.issue.state))
+      if(pilot.source, do: same_project_input?(source(item), pilot.source), else: start_state?(item.issue.state))
   end
 
   defp eligible?(pilot, item) do
@@ -850,6 +854,11 @@ defmodule SymphonyElixir.InternalPilot do
   defp candidate_source_line(_pilot, item), do: item.issue.description
 
   defp source(item), do: {item.team_id, item.state_id, item.issue.title, item.issue.description}
+
+  defp same_project_input?({team, state, title, current}, {team, state, title, original}) when is_binary(original),
+    do: InternalProjectProgress.source(current) == InternalProjectProgress.source(original)
+
+  defp same_project_input?(_current, _original), do: false
 
   defp start_run(pilot, item, supervisor) do
     scope = journal_scope(pilot)
@@ -926,9 +935,15 @@ defmodule SymphonyElixir.InternalPilot do
   defp seed_workspace(%{workspace: workspace, mode: mode}), do: Repository.seed(workspace, mode)
 
   defp launch_phase(%{mode: :project, proposal: nil} = pilot, supervisor) do
-    phase = pilot.run.phase
-    task = Task.Supervisor.async_nolink(supervisor, fn -> {:proposal, phase, InternalProject.stage(pilot)} end)
-    %{pilot | prepared: nil, task: task, started_at: DateTime.utc_now()}
+    case InternalProject.publish_progress(pilot) do
+      :ok ->
+        phase = pilot.run.phase
+        task = Task.Supervisor.async_nolink(supervisor, fn -> {:proposal, phase, InternalProject.stage(pilot)} end)
+        %{pilot | prepared: nil, task: task, started_at: DateTime.utc_now(), reason: nil}
+
+      {:error, reason} ->
+        %{pilot | reason: reason}
+    end
   end
 
   defp launch_phase(%{mode: :project} = pilot, supervisor), do: launch_worker(pilot, supervisor)

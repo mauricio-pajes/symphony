@@ -420,3 +420,7 @@ Use this exact structure for the persistent workpad comment and keep it updated 
 
 - <only include when something was confusing during execution>
 ````
+
+For enrolled project pilots, the selected Linear issue description includes a
+managed phase checklist and an excerpt of verified understanding after its Jira
+link. Symphony updates this section before starting each phase.

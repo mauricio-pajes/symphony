@@ -12,6 +12,7 @@ The [Code Complete publisher](elixir/README.md#approved-review-publication) reco
 The [review monitor](elixir/README.md#review-monitoring-and-corrections) returns verified changes requested to implementation with a durable handoff.
 The [readiness and QA gate](elixir/README.md#ready-for-test-and-qa-recovery) verifies current approvals, checks and environment evidence, and recovers owner-reported QA corrections.
 The independent [terminal console](tui/README.md) reads the running daemon's queue and session snapshots.
+The enrolled project pilot also shows its verified phase checklist and understanding in the Linear issue.
 The [Linear-to-Human-Review pilot](elixir/README.md#synthetic-linear-to-human-review-pilot) exercises the daemon and its isolated internal phases. Its [authenticated modes](elixir/README.md#authenticated-multi-agent-pilot) publish a verified test-repository diff, check results and, in multi-agent mode, the Gemini plan and Claude Code review on a scoped Linear issue with simulated Jira requirements.
 
 The [continuous Stockroom queue](elixir/README.md#continuous-stockroom-queue) picks up synthetic API and frontend work from Linear. It can mark the selected issue In Progress before work starts, then captures API-only changes in Bruno and catalog interactions in the browser before Human Review.
