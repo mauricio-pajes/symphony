@@ -246,11 +246,11 @@ Synthetic internal pilot.
     return workflow
 
 
-def start_daemon(binary, workflow, port, log):
+def start_daemon(binary, workflow, port, log, path=None):
     env = {**os.environ, "ERL_FLAGS": "+S 4:4 +SDcpu 2 +SDio 2", "LINEAR_API_KEY": "must-not-reach-provider"}
     local_bin = workflow.parent / "bin"
     if local_bin.is_dir():
-        env["PATH"] = os.pathsep.join([str(local_bin), env["PATH"]])
+        env["PATH"] = os.pathsep.join([str(local_bin), path or env["PATH"]])
     with log.open("a") as output:
         return subprocess.Popen(
             [str(binary), ACKNOWLEDGEMENT, "--port", str(port), "--logs-root", str(log.parent / "logs"), str(workflow)],

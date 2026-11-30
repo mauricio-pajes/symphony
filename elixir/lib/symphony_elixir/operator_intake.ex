@@ -116,11 +116,32 @@ defmodule SymphonyElixir.OperatorIntake do
     end
   end
 
-  defp fixture_issue("GET", "/rest/api/3/issue/PILOT-1", _query, nil, _settings) do
+  @doc "Reads the private registration only when the observed Linear issue and Jira identity still match."
+  @spec registered_source(map(), String.t(), String.t()) :: {:ok, map()} | {:error, atom()}
+  def registered_source(config, id, reference) do
+    with profile when is_map(profile) <- config.agent.operator,
+         true <- OperatorAccess.uuid?(id),
+         {:ok, jira} <- jira_identity(config, reference),
+         expected = source_record(jira),
+         {:ok, %{"issue_id" => ^id, "source" => ^expected, "context" => context} = record} <-
+           read_context(context_path(profile, id)),
+         true <- valid_context?(context) do
+      {:ok, record}
+    else
+      _unconfirmed -> {:error, :operator_source_unconfirmed}
+    end
+  end
+
+  defp fixture_issue("GET", "/rest/api/3/issue/PILOT-" <> number, _query, nil, _settings)
+       when number in ["1", "4", "5", "7"] do
     {:ok,
      %{
        status: 200,
-       body: %{"id" => "10001", "key" => "PILOT-1", "fields" => %{"project" => %{"id" => "100", "key" => "PILOT"}, "updated" => "fixture-1"}}
+       body: %{
+         "id" => "1000" <> number,
+         "key" => "PILOT-" <> number,
+         "fields" => %{"project" => %{"id" => "100", "key" => "PILOT"}, "updated" => "fixture-1"}
+       }
      }}
   end
 
@@ -264,9 +285,8 @@ defmodule SymphonyElixir.OperatorIntake do
   defp valid_context?(text), do: is_binary(text) and byte_size(text) <= @max_context and String.valid?(text)
 
   defp record_context(profile, id, jira, context) do
-    directory = Path.dirname(profile["token_file"])
-    path = Path.join(directory, "intake-#{id}.json")
-    source = %{"id" => jira.id, "project" => jira.project_id, "url" => jira.url, "revision" => jira.revision}
+    path = context_path(profile, id)
+    source = source_record(jira)
 
     case read_context(path) do
       {:ok, %{"source" => ^source, "context" => previous}} when context in [nil, previous] -> :ok
@@ -275,6 +295,11 @@ defmodule SymphonyElixir.OperatorIntake do
       _conflict -> {:error, :operator_context_conflict}
     end
   end
+
+  defp context_path(profile, id), do: Path.join(Path.dirname(profile["token_file"]), "intake-#{id}.json")
+
+  defp source_record(jira),
+    do: %{"id" => jira.id, "project" => jira.project_id, "url" => jira.url, "revision" => jira.revision}
 
   defp read_context(path) do
     with {:ok, %File.Stat{type: :regular, links: 1, mode: mode, size: size}} when size <= @max_record <- File.lstat(path),

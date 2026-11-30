@@ -46,8 +46,8 @@ class OperatorFixture(pilot.LinearFixture):
             })
         if "query SymphonyOperatorLookup" in query:
             assert variables["id"] == ISSUE and variables["team"] == pilot.TEAM and variables["project"] == PROJECT
-            assert {"description": {"eq": pilot.JIRA}} in variables["links"]
-            assert {"description": {"startsWith": pilot.JIRA + "\n"}} in variables["links"]
+            assert {"description": {"eq": self.jira}} in variables["links"]
+            assert {"description": {"startsWith": self.jira + "\n"}} in variables["links"]
             assert all("contains" not in clause["description"] for clause in variables["links"])
             exact = self.connection([self.issue()] if self.exists or self.foreign_issue else [])
             linked = self.connection([self.issue()] if self.exists else [])
@@ -57,7 +57,7 @@ class OperatorFixture(pilot.LinearFixture):
         if "mutation SymphonyOperatorCreate" in query:
             assert not self.exists, "registration tried a duplicate mutation"
             assert variables["input"] == {
-                "id": ISSUE, "title": "Jira PILOT-1", "description": pilot.JIRA, "teamId": pilot.TEAM,
+                "id": ISSUE, "title": "Jira " + self.jira.rsplit("/", 1)[-1], "description": self.jira, "teamId": pilot.TEAM,
                 "projectId": PROJECT, "stateId": pilot.TODO,
             }, variables
             self.exists = True
@@ -86,7 +86,7 @@ class OperatorFixture(pilot.LinearFixture):
         }
 
 
-def workflow(root, server, args, token_file):
+def workflow(root, server, args, token_file, implementation="recoverable_fixture", extras=""):
     config = pilot.write_workflow(root, server, args)
     operator = {
         "token_file": str(token_file), "jira_project_id": "100", "viewer_id": VIEWER, "workspace_id": WORKSPACE,
@@ -95,7 +95,8 @@ def workflow(root, server, args, token_file):
     front_matter = (
         f"  operator: {json.dumps(operator)}\n"
         "  internal_pilot:\n"
-        "    implementation: recoverable_fixture\n"
+        f"    implementation: {implementation}\n"
+        f"{extras}"
     )
     config.write_text(config.read_text().replace("  internal_pilot:\n", front_matter))
     return config

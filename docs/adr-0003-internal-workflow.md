@@ -126,6 +126,28 @@ copy. The original workspace stays read-only. A missing command or a
 nonzero exit prevents a validation receipt. This adds no second scheduler
 or state store.
 
+### Registered API and frontend pilots
+
+Extend the existing pilot with loopback-only modes instead of adding
+another scheduler. Bind enrollment to the operator's registered Jira
+identity, confirmed Linear issue and fixed fixture repository. Keep
+additional operator text and unverified source links on the host. Only
+the known synthetic criteria, bounded planning handoff and exact
+candidate reach the configured provider CLIs. Local lease work remains
+separate from the provider session shown in observability.
+An unclear synthetic issue uses a durable hold to bound its advisory
+classification to one call per registration. An unavailable phase
+provider holds the workflow before work can be dispatched.
+
+Persist accepted payloads by content digest in the private journal
+directory before committing their references. Recovery checks the digest,
+run, requirements and evidence kind before using each payload. A review
+correction keeps the rejected candidate and findings reference until
+the next implementation produces a different candidate. The installed
+fixture commands verify the candidate file digest, while host settlement
+also verifies the diff and seeded base. The owner gate observes the
+projected review package before accepting an approval.
+
 ## Alternatives and consequences
 
 - **External states as phases** are enough for the first increment. Multiple

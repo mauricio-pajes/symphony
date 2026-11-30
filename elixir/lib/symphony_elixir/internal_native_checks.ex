@@ -65,6 +65,10 @@ defmodule SymphonyElixir.InternalNativeChecks do
     end
   end
 
+  defp setup(false, "candidate-file-sha256", %{artifact: %{ref: file}, commits: %{head: head}}) do
+    setup(false, "file-sha256", %{artifact: %{ref: file, revision: head}})
+  end
+
   defp setup(false, "file-sha256", %{artifact: %{ref: file, revision: revision}})
        when is_binary(file) and is_binary(revision) and byte_size(revision) == 64 do
     if commit?(revision) and Regex.match?(~r/\A[A-Za-z0-9_][A-Za-z0-9_.-]*\z/, file) do

@@ -68,7 +68,7 @@ defmodule SymphonyElixir.AgentRouting do
     state = normalize_state(issue.state)
     default = Map.get(agent.providers_by_state, state, "codex")
 
-    if state in agent.classify_scope_states and unclear_scope?(issue, requirements) do
+    if state in agent.classify_scope_states and scope_unclear?(issue, requirements) do
       with {:ok, answer} <- classify.(classification_prompt(issue)),
            {:ok, preferred} <- parse_classification(answer) do
         allowed = ["codex" | Map.values(agent.providers_by_state)]
@@ -90,7 +90,8 @@ defmodule SymphonyElixir.AgentRouting do
       end)
   end
 
-  defp unclear_scope?(issue, requirements) do
+  @spec scope_unclear?(Issue.t(), String.t()) :: boolean()
+  def scope_unclear?(issue, requirements) do
     "scope-unclear" in Enum.map(issue.labels, &normalize_state/1) or
       not explicit_criteria?(requirements)
   end

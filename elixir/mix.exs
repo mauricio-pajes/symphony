@@ -32,6 +32,7 @@ defmodule SymphonyElixir.MixProject do
           SymphonyElixir.InternalContainerWorker,
           SymphonyElixir.InternalDispatch,
           SymphonyElixir.InternalPilot,
+          SymphonyElixir.InternalPilotEvidence,
           SymphonyElixir.InternalPilotFrontend,
           SymphonyElixir.InternalPilotInventory,
           SymphonyElixir.InternalPilotProviders,

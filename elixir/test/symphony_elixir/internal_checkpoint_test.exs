@@ -1,7 +1,7 @@
 defmodule SymphonyElixir.InternalCheckpointTest do
   use ExUnit.Case, async: true
 
-  alias SymphonyElixir.{InternalAdmission, InternalCheckpoint, InternalWorkflow}
+  alias SymphonyElixir.{InternalAdmission, InternalCheckpoint, InternalPilotEvidence, InternalWorkflow}
 
   @scope {"project", "issue"}
   @artifact %{ref: "diff", revision: "candidate", heads: %{"example/store" => %{base: "base-a", head: "head-a"}}}
@@ -18,8 +18,20 @@ defmodule SymphonyElixir.InternalCheckpointTest do
   @outcome %{version: 1, status: :succeeded}
 
   @tag :tmp_dir
+  test "rejects malformed and misbound phase evidence before restoring it", %{tmp_dir: directory} do
+    {:ok, run} = InternalWorkflow.new(@identity)
+    invalid = %{summary: "Missing digest"}
+    assert {:error, :pilot_evidence_unconfirmed} = InternalPilotEvidence.put(directory, run, :plan, invalid)
+    plan = %{summary: "Use the registered requirements", revision: "digest"}
+    assert {:ok, ref} = InternalPilotEvidence.put(directory, run, :plan, plan)
+    assert {:ok, %{plan: ^plan}} = InternalPilotEvidence.handoffs(directory, %{run | plan_ref: ref})
+    assert {:error, :pilot_evidence_unconfirmed} = InternalPilotEvidence.handoffs(directory, %{run | review_ref: ref})
+  end
+
+  @tag :tmp_dir
   test "commits each handoff with the lease and restores publication intent across boots", %{tmp_dir: tmp_dir} do
     {state, workspace, journal} = journal(tmp_dir)
+    artifact = put_in(@artifact.heads["example/web"], %{base: "base-b", head: "head-b"})
     {:ok, run} = InternalWorkflow.new(@identity)
     {:ok, checkpoint} = InternalCheckpoint.encode(run)
     assert :ok = InternalAdmission.admit(journal, @scope, run.run_id, "workspace", checkpoint)
@@ -33,7 +45,7 @@ defmodule SymphonyElixir.InternalCheckpointTest do
     assert %{understanding_ref: "walkthrough", investigation_ref: "sources"} = InternalWorkflow.handoff(restored)
 
     run = commit(journal, run, {:planning, "requirements", "plan", ["criterion"]})
-    run = commit(journal, run, {:implementation, "requirements", @artifact})
+    run = commit(journal, run, {:implementation, "requirements", artifact})
     run = commit(journal, run, {:validation, "requirements", "candidate", %{"criterion" => "test evidence"}})
     run = commit(journal, run, {:review, "requirements", "candidate", {:approved, "independent-review"}})
     assert run.phase == :demo
@@ -41,15 +53,18 @@ defmodule SymphonyElixir.InternalCheckpointTest do
     assert {:parked, :unverified_phase} = settle(run, {:demo, "requirements", "candidate", ""}).status
     run = commit(journal, run, {:demo, "requirements", "candidate", "demo"})
     binding = InternalWorkflow.review_binding(run)
-    assert binding.generation == 7 and binding.heads == @artifact.heads
+    assert binding.generation == 7 and binding.heads == artifact.heads
     assert {:ok, record} = InternalAdmission.lookup(journal, @scope)
     assert record.status == :review_pending
-    assert {:ok, ^run} = InternalCheckpoint.restore(record, observation(@artifact))
+    assert {:ok, ^run} = InternalCheckpoint.restore(record, observation(artifact))
     assert :ok = InternalAdmission.confirm_review(journal, @scope, {"run", 7})
 
     approval = %{actor: "owner", ref: "decision", binding: binding}
     event = {:approve, approval, binding}
-    observed = observation(@artifact)
+    observed = observation(artifact)
+    stale_artifact = put_in(artifact.heads["example/web"].head, "amended")
+    stale_observation = observation(stale_artifact)
+    assert {:error, :checkpoint_unconfirmed} = InternalCheckpoint.transition(journal, @scope, stale_observation, event)
     assert {:ok, approved} = InternalCheckpoint.transition(journal, @scope, observed, event)
     assert approved.phase == :code_complete
 
@@ -61,7 +76,18 @@ defmodule SymphonyElixir.InternalCheckpointTest do
     stale = InternalAdmission.replace_checkpoint(reopened, @scope, {"run", 7}, checkpoint, checkpoint)
     assert stale == {:error, :stale_checkpoint}
 
-    publication = %{id: approved.publication.id, binding: binding, review_refs: %{"example/store" => "pr-ref"}, qa_ref: "qa-list"}
+    publication = %{
+      id: approved.publication.id,
+      binding: binding,
+      review_refs: %{"example/store" => "pr-api", "example/web" => "pr-web"},
+      qa_ref: "qa-list"
+    }
+
+    incomplete = %{publication | review_refs: Map.delete(publication.review_refs, "example/web")}
+
+    assert {:error, :invalid_publication_observation} =
+             InternalCheckpoint.transition(reopened, @scope, observed, {:published, incomplete})
+
     assert {:ok, monitoring} = InternalCheckpoint.transition(reopened, @scope, observed, {:published, publication})
     assert monitoring.phase == :review_monitoring
     readiness = %{id: publication.id, binding: binding, approvals: true, checks: true, threads: true, environment: true}

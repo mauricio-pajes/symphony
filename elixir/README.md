@@ -518,6 +518,55 @@ Run `test/support/operator_pilot.py` with the same binary, socket and image
 arguments as the [synthetic fixture](#isolated-internal-phase-fixture) to
 exercise registration, readback, approvals and QA on a loopback tracker.
 
+### Registered multi-agent engineering pilot
+
+Run from the Elixir directory with Docker and a local Python Alpine image.
+The harness registers a synthetic Jira issue and drives the built daemon
+against a loopback Linear GraphQL service.
+
+```bash
+mix build
+python3 test/support/engineering_pilot.py \
+  --socket /path/to/docker.sock \
+  --image "$(docker image inspect python:3.12-alpine --format '{{.Id}}')"
+```
+
+The harness covers the API path, a frontend correction after Claude Code
+requests changes, a tampered plan, an unavailable provider, and unclear
+Jira scope. It uses deterministic provider and demo executables.
+Add `--real-providers --scenario api` to run
+the authenticated Gemini, Codex and Claude Code CLIs with synthetic
+inputs. This option still simulates demo recording and delivery.
+
+To configure the same modes in a dedicated loopback workflow, set
+`agent.internal_pilot.implementation` to `engineering_api` for `PILOT-4`
+or `engineering_ui` for `PILOT-5`. Set the scoped issue UUID,
+`in_progress_state_id`, and the applicable absolute `demo_runner` or
+`frontend_runner` path. Use the matching operator profile. Each run is
+bound to one registered issue and one seeded repository.
+
+The additional `engineering_scope` mode binds `PILOT-7` and needs no demo
+runner. When the fixture lacks the acceptance criteria needed to proceed,
+Symphony records a hold and asks Codex for one advisory assessment. A
+restart retains the hold while the requirements still need clarification.
+
+Symphony rechecks the registration and records understanding and
+investigation privately before planning. Extra operator context stays on
+the host. External links in that context are tracked as unverified. The
+fixture criteria are explicit, so the workflow calls Gemini for planning,
+Codex once per implementation attempt and Claude Code for independent
+review. Native checks run against the candidate file in a read-only
+container. A review correction returns the findings to the next Codex
+attempt and revalidates the changed candidate before review.
+
+The checkpoint references the accepted plan, research, review and demo
+records. At a committed phase boundary, a restart checks those records
+and the source and candidate before resuming. Human Review includes the
+exact diff, completed checks and the verified demo references. The
+operator approval checks the same evidence again before recording Code
+Complete. Real project admission, cross-repository execution, and
+publication remain features of their respective project adapters.
+
 ### Minimal workflow example
 
 Minimal example:

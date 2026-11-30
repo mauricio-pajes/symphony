@@ -58,7 +58,10 @@ defmodule SymphonyElixir.OperatorAccess do
 
   @doc "Returns whether the profile is bound to the synthetic recoverable runner."
   @spec fixture?(term()) :: boolean()
-  def fixture?(%{"implementation" => "recoverable_fixture"}), do: true
+  def fixture?(%{"implementation" => mode})
+      when mode in ["recoverable_fixture", "engineering_api", "engineering_ui", "engineering_scope"],
+      do: true
+
   def fixture?(_pilot), do: false
 
   @doc "Validates a canonical Linear identifier for a scoped operation."

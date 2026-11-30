@@ -10,15 +10,18 @@ defmodule SymphonyElixir.InternalPilot do
   require Logger
 
   alias SymphonyElixir.AgentProfiles.{Availability, Profile}
+  alias SymphonyElixir.AgentRouter
   alias SymphonyElixir.AgentRouter.Request
-  alias SymphonyElixir.{EngineeringPolicy, InternalAdmission, InternalDispatch, InternalWorkflow, Tracker}
+  alias SymphonyElixir.{AgentRouting, EngineeringPolicy, InternalAdmission, InternalDispatch, InternalWorkflow, Tracker}
   alias SymphonyElixir.InternalCheckpoint
   alias SymphonyElixir.InternalContainerWorker, as: Worker
+  alias SymphonyElixir.InternalPilotEvidence, as: Evidence
   alias SymphonyElixir.InternalPilotInventory, as: Inventory
   alias SymphonyElixir.InternalPilotProviders, as: Providers
   alias SymphonyElixir.InternalPilotRepository, as: Repository
   alias SymphonyElixir.Jira.Client, as: Jira
   alias SymphonyElixir.Linear.InternalPilot, as: Linear
+  alias SymphonyElixir.{OperatorAccess, OperatorIntake}
 
   @jira_origin "https://jira.fixture.test"
   @criteria "fixture-response"
@@ -28,6 +31,7 @@ defmodule SymphonyElixir.InternalPilot do
   @start_states ["todo", "to do"]
   @demo_modes [:api_demo, :ui_filter, :ui_sort]
   @independent_modes [:multi_agent | @demo_modes]
+  @engineering_modes ["engineering_api", "engineering_ui", "engineering_scope"]
   @provider_retry_delays [5_000, 15_000]
   @retryable_provider_errors [
     :gemini_pilot_invalid_plan,
@@ -76,6 +80,9 @@ defmodule SymphonyElixir.InternalPilot do
     :provider_retry,
     :transition_observation_until,
     :recoverable,
+    :engineering,
+    :evidence_directory,
+    :operator_profile,
     provider_retries: %{},
     history: %{}
   ]
@@ -96,6 +103,8 @@ defmodule SymphonyElixir.InternalPilot do
          {:ok, %{status: :human_review} = record} <- InternalAdmission.lookup(pilot.journal, scope),
          {:ok, observed} <- checkpoint_observation(pilot, item),
          {:ok, run} <- InternalCheckpoint.restore(record, observed),
+         {:ok, restored} <- restore_handoffs(%{pilot | item: item}, run),
+         :ok <- verify_engineering_projection(restored, run),
          binding when not is_nil(binding) <- InternalWorkflow.review_binding(run) do
       approval_id = approval_id(binding)
       operator_action(action, params, run, binding, approval_id, {pilot.journal, scope, observed})
@@ -142,8 +151,8 @@ defmodule SymphonyElixir.InternalPilot do
   @spec validate(map()) :: :ok | {:error, term()}
   def validate(%{agent: %{internal_pilot: nil}}), do: :ok
 
-  def validate(%{agent: %{internal_pilot: pilot}, tracker: tracker, workspace: workspace, worker: worker}) do
-    with mode when mode in ["fixture", "recoverable_fixture", "codex", "multi_agent", "api_demo", "queue"] <-
+  def validate(%{agent: %{internal_pilot: pilot}, tracker: tracker, workspace: workspace, worker: worker} = config) do
+    with mode when mode in ["fixture", "recoverable_fixture", "codex", "multi_agent", "api_demo", "queue" | @engineering_modes] <-
            Map.get(pilot, "implementation", "fixture"),
          true <- configured_runners?(mode, Map.fetch(pilot, "demo_runner"), Map.fetch(pilot, "frontend_runner")),
          {:ok, _since} <- queue_since(mode, Map.get(pilot, "queue_since")),
@@ -160,7 +169,7 @@ defmodule SymphonyElixir.InternalPilot do
          true <- is_binary(image) and Regex.match?(~r/\Asha256:[a-f0-9]{64}\z/, image),
          true <- tracker.kind == "linear" and is_binary(tracker.project_slug) and tracker.project_slug != "",
          true <- allowed_endpoint?(tracker.endpoint) and worker.ssh_hosts == [] and absolute?(workspace.root),
-         true <- mode != "recoverable_fixture" or tracker.endpoint != "https://api.linear.app/graphql",
+         true <- operator_boundary?(config, pilot, mode),
          true <- Enum.any?(tracker.active_states, &start_state?/1),
          true <- @review not in (tracker.active_states ++ tracker.terminal_states) do
       :ok
@@ -168,6 +177,13 @@ defmodule SymphonyElixir.InternalPilot do
       _invalid -> {:error, :invalid_internal_pilot_config}
     end
   end
+
+  defp operator_boundary?(config, _pilot, mode) when mode in @engineering_modes do
+    is_map(config.agent.operator) and OperatorAccess.validate(config) == :ok
+  end
+
+  defp operator_boundary?(config, pilot, _mode),
+    do: not OperatorAccess.fixture?(pilot) or config.tracker.endpoint != "https://api.linear.app/graphql"
 
   @spec open(map()) :: {:ok, t() | nil} | {:error, term()}
   def open(%{agent: %{internal_pilot: nil}}), do: {:ok, nil}
@@ -196,7 +212,10 @@ defmodule SymphonyElixir.InternalPilot do
         workspace: if(scope.issue_id, do: Path.join(root, "pilot@" <> scope.issue_id), else: root),
         image: settings["image"],
         mode: pilot_mode(settings["implementation"]),
-        recoverable: settings["implementation"] == "recoverable_fixture",
+        recoverable: OperatorAccess.fixture?(settings),
+        engineering: settings["implementation"] in @engineering_modes,
+        evidence_directory: settings["state_directory"],
+        operator_profile: config.agent.operator,
         demo_runner: settings["demo_runner"],
         frontend_runner: settings["frontend_runner"],
         queue_since: since
@@ -246,6 +265,11 @@ defmodule SymphonyElixir.InternalPilot do
     finish_queue_run(queue, worker_result(current, ref, result, config))
   end
 
+  def worker_result(%__MODULE__{mode: :scope_fixture, task: %Task{ref: ref}} = pilot, ref, {:scope_assessment, result}, config) do
+    Process.demonitor(ref, [:flush])
+    accept_scope_assessment(%{pilot | task: nil}, result, config)
+  end
+
   def worker_result(%__MODULE__{task: %Task{ref: ref}} = pilot, ref, result, config) do
     Process.demonitor(ref, [:flush])
     pilot = %{pilot | task: nil}
@@ -273,11 +297,35 @@ defmodule SymphonyElixir.InternalPilot do
 
   def worker_result(pilot, _ref, _result, _config), do: pilot
 
-  defp accept_demo(pilot, evidence, config) do
-    if pinned(config) == pilot.config do
-      advance_review(%{pilot | demo_evidence: evidence})
+  defp accept_scope_assessment(pilot, result, config) do
+    with {:ok, assessment} <- result,
+         true <- pinned(config) == pilot.config,
+         {:ok, item} <- Linear.read(pilot.scope),
+         true <- current_source?(pilot, item),
+         {:ok, _ref} <- save_evidence(pilot, :scope_assessment, assessment) do
+      stop(pilot, :pilot_scope_requires_clarification)
     else
-      stop(pilot, :pilot_configuration_changed)
+      _unconfirmed -> stop(pilot, :pilot_invalid_scope_assessment)
+    end
+  end
+
+  defp accept_demo(pilot, evidence, config) do
+    cond do
+      pinned(config) != pilot.config ->
+        stop(pilot, :pilot_configuration_changed)
+
+      pilot.engineering ->
+        accept_engineering_demo(pilot, evidence)
+
+      true ->
+        advance_review(%{pilot | demo_evidence: evidence})
+    end
+  end
+
+  defp accept_engineering_demo(pilot, evidence) do
+    case demo_description(%{pilot | demo_evidence: evidence}, pilot.run.artifact.revision) do
+      {:ok, _description} -> %{pilot | demo_evidence: evidence}
+      {:error, _invalid} -> stop(pilot, :pilot_demo_unconfirmed)
     end
   end
 
@@ -287,7 +335,7 @@ defmodule SymphonyElixir.InternalPilot do
         case phase do
           :planning -> {:plan, "received Gemini plan"}
           :implementation -> {:proposal, "received bounded Codex proposal"}
-          :review -> {:review, "received Claude Code approval"}
+          :review -> {:review, "received Claude Code verdict"}
         end
 
       log(pilot, message)
@@ -342,7 +390,8 @@ defmodule SymphonyElixir.InternalPilot do
         %{pilot | reason: :pilot_restore_pending}
 
       {:ok, %{status: :review_pending}} ->
-        %{pilot | reason: :pilot_review_transition_unconfirmed}
+        reason = if pilot.engineering, do: :pilot_engineering_review_pending, else: :pilot_review_transition_unconfirmed
+        %{pilot | reason: reason}
 
       {:ok, _previous} ->
         stop(pilot, :pilot_parked_after_restart)
@@ -543,8 +592,16 @@ defmodule SymphonyElixir.InternalPilot do
   defp running_phase(%{prepared: nil, run: %{phase: :planning}}), do: {:gemini, "Gemini is planning"}
   defp running_phase(%{prepared: nil, run: %{phase: :implementation}}), do: {:codex, "Codex is preparing the implementation"}
   defp running_phase(%{prepared: nil, run: %{phase: :review}}), do: {:claude, "Claude Code is reviewing the diff"}
-  defp running_phase(%{prepared: nil, run: %{phase: :human_review}, mode: :api_demo}), do: {:gemini, "Gemini is producing the Bruno demos"}
-  defp running_phase(%{prepared: nil, run: %{phase: :human_review}}), do: {:gemini, "Gemini is producing the browser demo"}
+  defp running_phase(%{prepared: nil, mode: :scope_fixture}), do: {:codex, "Codex is assessing the unclear scope"}
+
+  defp running_phase(%{prepared: nil, run: %{phase: phase}, mode: :api_demo}) when phase in [:demo, :human_review],
+    do: {:gemini, "Gemini is producing the Bruno demos"}
+
+  defp running_phase(%{prepared: nil, run: %{phase: phase}}) when phase in [:demo, :human_review],
+    do: {:gemini, "Gemini is producing the browser demo"}
+
+  defp running_phase(%{engineering: true, prepared: %{attempt: %{phase: phase}}}),
+    do: {nil, "Local verification: #{phase}"}
 
   defp running_phase(%{prepared: prepared}) do
     {prepared.decision.target.provider, "Internal phase: #{prepared.attempt.phase}"}
@@ -558,15 +615,42 @@ defmodule SymphonyElixir.InternalPilot do
     pilot = %{pilot | item: item}
     scope = journal_scope(pilot)
 
-    with true <- eligible?(pilot, item),
+    with true <- eligible?(pilot, item) or (pilot.engineering and item.state_id == pilot.scope.progress_id),
          {:ok, %{status: :ready, lease: nil} = record} <- InternalAdmission.lookup(pilot.journal, scope),
          {:ok, observation} <- checkpoint_observation(pilot, item),
          {:ok, run} <- InternalCheckpoint.restore(record, observation),
+         true <- not pilot.engineering or item.state_id == pilot.scope.progress_id or run.generation == 0,
+         {:ok, pilot} <- restore_handoffs(pilot, run),
          :ok <- InternalAdmission.resume(pilot.journal, scope, {run.run_id, run.generation}) do
       log(pilot, "restored phase=#{run.phase} generation=#{run.generation}")
-      launch_phase(%{pilot | run: run, source: source(item), reason: nil}, supervisor)
+      pilot = %{pilot | run: run, source: source(item), reason: nil}
+
+      if pilot.engineering and item.state_id != pilot.scope.progress_id do
+        begin_work(pilot, supervisor)
+      else
+        launch_phase(pilot, supervisor)
+      end
     else
       _unconfirmed -> stop(pilot, :pilot_checkpoint_unconfirmed)
+    end
+  end
+
+  defp observe(%{reason: :pilot_engineering_review_pending} = pilot, _supervisor, {:ok, item}) do
+    pilot = %{pilot | item: item}
+    scope = journal_scope(pilot)
+
+    if review_observed?(pilot) do
+      confirm_review(pilot)
+    else
+      with true <- item.state_id == pilot.scope.progress_id,
+           {:ok, %{status: :review_pending} = record} <- InternalAdmission.lookup(pilot.journal, scope),
+           {:ok, observation} <- checkpoint_observation(pilot, item),
+           {:ok, run} <- InternalCheckpoint.restore(record, observation),
+           {:ok, pilot} <- restore_handoffs(pilot, run) do
+        advance_review(%{pilot | run: run, source: source(item)})
+      else
+        _unconfirmed -> stop(pilot, :pilot_checkpoint_unconfirmed)
+      end
     end
   end
 
@@ -578,7 +662,7 @@ defmodule SymphonyElixir.InternalPilot do
       pilot.reason == :pilot_demo_pending and eligible?(pilot, item) -> launch_demo(pilot, supervisor)
       pilot.reason == :pilot_demo_pending -> stop(pilot, :pilot_issue_changed)
       pilot.reason != nil -> pilot
-      eligible?(pilot, item) -> dispatch_observed(pilot, supervisor)
+      current_source?(pilot, item) -> dispatch_observed(pilot, supervisor)
       pilot.source != nil -> stop(pilot, :pilot_issue_changed)
       true -> pilot
     end
@@ -617,7 +701,7 @@ defmodule SymphonyElixir.InternalPilot do
   defp admit(pilot, item, scope, supervisor) do
     run_id = unique_id()
 
-    with {:ok, %{description: requirements}} <- fetch_jira(item.issue.description, pilot.mode),
+    with {:ok, %{revision: requirements, source_revision: source_revision}} <- requirements(pilot, item),
          {:ok, policy} <- engineering_policy(pilot.mode),
          {_repository, policy_revision} <- EngineeringPolicy.identity(policy),
          :ok <- File.mkdir(pilot.workspace),
@@ -628,12 +712,12 @@ defmodule SymphonyElixir.InternalPilot do
              run_id: run_id,
              issue_id: elem(scope, 1),
              project_id: elem(scope, 0),
-             requirements_revision: digest(requirements),
+             requirements_revision: requirements,
              policy_revision: policy_revision,
              engineering_policy: policy,
              independent_review: pilot.mode != :codex,
-             owner_id: if(pilot.recoverable, do: "fixture-owner"),
-             source_revision: if(pilot.recoverable, do: source_revision(item))
+             owner_id: owner_id(pilot),
+             source_revision: if(pilot.recoverable, do: source_revision)
            }),
          {:ok, checkpoint} <- InternalCheckpoint.encode(run),
          :ok <- InternalAdmission.admit(pilot.journal, scope, run_id, workspace_id, checkpoint) do
@@ -648,7 +732,7 @@ defmodule SymphonyElixir.InternalPilot do
 
   defp begin_work(pilot, supervisor) do
     with {:ok, item} <- Linear.read(pilot.scope),
-         true <- eligible?(pilot, item) do
+         true <- eligible?(pilot, item) and source_still_bound?(pilot, item) do
       response = Linear.move_to_progress(pilot.scope)
       log(pilot, "requested In Progress result=#{inspect(response)}")
       observe(%{pilot | reason: :pilot_start_transition_unconfirmed}, supervisor, Linear.read(pilot.scope))
@@ -662,7 +746,7 @@ defmodule SymphonyElixir.InternalPilot do
     current = source(item)
 
     cond do
-      current == expected and item.issue.state == "In Progress" ->
+      current == expected and item.issue.state == "In Progress" and source_still_bound?(pilot, item) ->
         log(pilot, "confirmed state=In Progress")
         launch_phase(%{pilot | reason: nil, source: expected}, supervisor)
 
@@ -676,6 +760,34 @@ defmodule SymphonyElixir.InternalPilot do
 
   defp seed_workspace(%{mode: :fixture}), do: :ok
   defp seed_workspace(%{workspace: workspace, mode: mode}), do: Repository.seed(workspace, mode)
+
+  defp launch_phase(%{mode: :scope_fixture, run: %{phase: :understanding} = run} = pilot, supervisor) do
+    # A durable hold records the attempt before calling the model. An interrupted
+    # advisory classification is never replayed for this registration.
+    with {:ok, %{description: text}} <- requirements(pilot, pilot.item),
+         true <- AgentRouting.scope_unclear?(pilot.item.issue, text),
+         :ok <- InternalAdmission.hold(pilot.journal, journal_scope(pilot), {run.run_id, run.generation}, :parked) do
+      launch_external(pilot, supervisor, :codex, fn ->
+        {:scope_assessment, Repository.classify_scope(pilot.workspace, text)}
+      end)
+    else
+      _unconfirmed -> stop(pilot, :pilot_evidence_unconfirmed)
+    end
+  end
+
+  defp launch_phase(%{engineering: true, run: %{phase: :implementation}, proposal: nil} = pilot, supervisor) do
+    with %{summary: summary} <- pilot.plan,
+         {:ok, correction} <- correction_handoff(pilot) do
+      handoff = %{plan: summary, correction: correction}
+      launch_provider(pilot, supervisor, :codex, fn -> Repository.propose(pilot.workspace, handoff, pilot.mode) end)
+    else
+      _unconfirmed -> stop(pilot, :pilot_evidence_unconfirmed)
+    end
+  end
+
+  defp launch_phase(%{engineering: true, run: %{phase: :demo}, demo_evidence: nil} = pilot, supervisor) do
+    launch_demo(pilot, supervisor)
+  end
 
   defp launch_phase(%{mode: mode, run: %{phase: :planning}, plan: nil, workspace: workspace} = pilot, supervisor)
        when mode in @independent_modes do
@@ -694,7 +806,8 @@ defmodule SymphonyElixir.InternalPilot do
 
     case Repository.artifact(workspace, mode) do
       {:ok, %{revision: ^revision} = artifact} ->
-        launch_provider(pilot, supervisor, :claude, fn -> Providers.review(workspace, artifact, mode) end)
+        review = if pilot.engineering, do: &Providers.review_candidate/3, else: &Providers.review/3
+        launch_provider(pilot, supervisor, :claude, fn -> review.(workspace, artifact, mode) end)
 
       _changed ->
         stop(pilot, :pilot_review_artifact_changed)
@@ -709,7 +822,8 @@ defmodule SymphonyElixir.InternalPilot do
         worker = pilot.worker
         lease = prepared.lease
         task = Task.Supervisor.async_nolink(supervisor, fn -> Worker.run(worker, lease, 15_000) end)
-        log(pilot, "started phase=#{prepared.attempt.phase} provider=#{prepared.decision.target.provider}")
+        provider = if pilot.engineering, do: :local, else: prepared.decision.target.provider
+        log(pilot, "started phase=#{prepared.attempt.phase} provider=#{provider}")
         %{pilot | run: run, prepared: prepared, task: task, started_at: DateTime.utc_now()}
 
       _deferred_or_failed ->
@@ -718,24 +832,54 @@ defmodule SymphonyElixir.InternalPilot do
   end
 
   defp launch_provider(pilot, supervisor, provider, run) do
-    phase = pilot.run.phase
-    task = Task.Supervisor.async_nolink(supervisor, fn -> {:provider, phase, run.()} end)
-    log(pilot, "started authenticated provider=#{provider} phase=#{phase}")
-    %{pilot | prepared: nil, task: task, started_at: DateTime.utc_now()}
+    launch_external(pilot, supervisor, provider, fn -> {:provider, pilot.run.phase, run.()} end)
   end
 
   defp launch_demo(pilot, supervisor) do
     %{workspace: workspace, mode: mode, run: %{artifact: %{revision: revision}}} = pilot
     {client, runner} = if mode == :api_demo, do: {"bruno", pilot.demo_runner}, else: {"browser", pilot.frontend_runner}
-    task = Task.Supervisor.async_nolink(supervisor, fn -> {:demo, Providers.demo(workspace, revision, runner, mode)} end)
-    log(pilot, "started authenticated provider=gemini phase=demo client=#{client}")
-    %{pilot | prepared: nil, task: task, started_at: DateTime.utc_now(), reason: nil}
+    log(pilot, "selected demo client=#{client}")
+    launch_external(pilot, supervisor, :gemini, fn -> {:demo, Providers.demo(workspace, revision, runner, mode)} end)
+  end
+
+  defp launch_external(pilot, supervisor, provider, run) do
+    case authorize_external(pilot, provider) do
+      :ok ->
+        task = Task.Supervisor.async_nolink(supervisor, run)
+        log(pilot, "started authenticated provider=#{provider} phase=#{pilot.run.phase}")
+        %{pilot | prepared: nil, task: task, started_at: DateTime.utc_now(), reason: nil}
+
+      :error ->
+        stop(pilot, :pilot_provider_unavailable)
+    end
+  end
+
+  defp authorize_external(%{engineering: true} = pilot, provider) do
+    {provider_for_phase, capability, _script} = Map.fetch!(@phase_specs, pilot.run.phase)
+    routing = routing(pilot, provider_for_phase, capability, nil)
+
+    with {:ok, workspace_id} <- Worker.workspace_id(pilot.worker, pilot.workspace),
+         request = %{routing.request | workspace_id: workspace_id},
+         availability = external_availability(routing.availability, provider),
+         {:ok, %{target: %{provider: ^provider}}} <- AgentRouter.route(request, routing.profiles, availability) do
+      :ok
+    else
+      _denied -> :error
+    end
+  end
+
+  defp authorize_external(_pilot, _provider), do: :ok
+
+  defp external_availability(availability, provider) do
+    executable = %{gemini: "agy", codex: "codex", claude: "claude"}[provider]
+    if System.find_executable(executable), do: availability, else: %{availability | identities: %{}}
   end
 
   defp settle_observed(pilot, observed, config) do
     with true <- pinned(config) == pilot.config,
          {:ok, item} <- Linear.read(pilot.scope),
          true <- eligible?(pilot, item),
+         true <- source_still_bound?(pilot, item),
          {:ok, next, directive} <-
            InternalDispatch.settle(pilot.worker, pilot.journal, pilot.run, pilot.prepared, observed, fn -> verify(pilot) end) do
       advance(%{pilot | run: next, item: item}, directive)
@@ -744,7 +888,15 @@ defmodule SymphonyElixir.InternalPilot do
     end
   end
 
+  defp advance(%{engineering: true, run: run} = pilot, :dispatch) do
+    case restore_handoffs(pilot, run) do
+      {:ok, restored} -> %{restored | proposal: nil}
+      _unconfirmed -> stop(pilot, :pilot_evidence_unconfirmed)
+    end
+  end
+
   defp advance(pilot, :dispatch), do: pilot
+  defp advance(%{engineering: true} = pilot, {:park, :human_review}), do: advance_review(pilot)
   defp advance(%{mode: mode} = pilot, {:park, :human_review}) when mode in @demo_modes, do: %{pilot | reason: :pilot_demo_pending}
   defp advance(pilot, {:park, :human_review}), do: advance_review(pilot)
   defp advance(pilot, {:park, reason}), do: %{pilot | reason: reason}
@@ -754,6 +906,7 @@ defmodule SymphonyElixir.InternalPilot do
     # Park first and re-read before the sole mutation attempt.
     with {:ok, item} <- Linear.read(pilot.scope),
          true <- eligible?(pilot, item),
+         true <- source_still_bound?(pilot, item),
          {:ok, description} <- review_description(pilot, item) do
       log(pilot, "verified all phases; projecting Human Review")
       response = Linear.move_to_review(pilot.scope, description)
@@ -793,7 +946,9 @@ defmodule SymphonyElixir.InternalPilot do
 
   defp verify_review_observation(%{recoverable: true} = pilot, record) do
     with {:ok, observation} <- checkpoint_observation(pilot, pilot.item),
-         {:ok, %{demo_ref: demo}} when is_binary(demo) <- InternalCheckpoint.restore(record, observation) do
+         {:ok, %{demo_ref: demo} = run} when is_binary(demo) <- InternalCheckpoint.restore(record, observation),
+         {:ok, restored} <- restore_handoffs(pilot, run),
+         :ok <- verify_engineering_projection(restored, run) do
       :ok
     else
       _unconfirmed -> {:error, :pilot_review_evidence_unconfirmed}
@@ -816,6 +971,21 @@ defmodule SymphonyElixir.InternalPilot do
 
   defp verify_review_observation(_pilot, _record), do: {:error, :pilot_review_evidence_unconfirmed}
 
+  defp verify_engineering_projection(%{engineering: true} = pilot, run) do
+    body = pilot.item.issue.description
+
+    with true <- is_binary(body),
+         [original, _rest] <- String.split(body, "\n", parts: 2),
+         {:ok, expected} <- review_description(%{pilot | run: run}, %{issue: %{description: original}}),
+         true <- String.trim_trailing(body) == String.trim_trailing(expected) do
+      :ok
+    else
+      _unconfirmed -> :error
+    end
+  end
+
+  defp verify_engineering_projection(_pilot, _run), do: :ok
+
   defp review_description(%{mode: :fixture}, _item), do: {:ok, nil}
 
   defp review_description(%{run: %{artifact: %{revision: revision}}} = pilot, %{issue: %{description: description}})
@@ -823,7 +993,9 @@ defmodule SymphonyElixir.InternalPilot do
     with {:ok, %{revision: ^revision} = artifact} <- Repository.artifact(pilot.workspace, pilot.mode),
          {:ok, demo} <- demo_description(pilot, revision) do
       provider = if pilot.mode in @independent_modes, do: Providers.evidence(pilot.plan, pilot.review), else: ""
-      {:ok, Repository.review_description(description, artifact, provider <> demo, pilot.mode)}
+      evidence = if pilot.engineering, do: "\nEvidence SHA-256: " <> pilot.run.demo_ref <> "\n", else: ""
+      original = if pilot.engineering, do: String.trim(description), else: description
+      {:ok, Repository.review_description(original, artifact, provider <> demo <> evidence, pilot.mode)}
     else
       _unverified -> {:error, :codex_pilot_unverified_artifact}
     end
@@ -840,6 +1012,8 @@ defmodule SymphonyElixir.InternalPilot do
   defp demos_observed?(:api_demo, body), do: Inventory.demos_observed?(body)
   defp demos_observed?(mode, body) when mode in [:ui_filter, :ui_sort], do: SymphonyElixir.InternalPilotFrontend.demo_observed?(body)
   defp demos_observed?(_mode, _body), do: true
+
+  defp verify(%{engineering: true} = pilot), do: verify_engineering(pilot)
 
   defp verify(%{mode: mode, run: %{phase: :planning, requirements_revision: requirements}, plan: %{revision: plan}})
        when mode in @independent_modes,
@@ -897,23 +1071,92 @@ defmodule SymphonyElixir.InternalPilot do
   defp verify_artifact(%{phase: :demo, requirements_revision: requirements}, revision),
     do: {:demo, requirements, revision, "fixture:verified-response"}
 
+  defp verify_engineering(%{run: %{phase: phase, requirements_revision: revision}} = pilot)
+       when phase in [:understanding, :investigation] do
+    with {:ok, packet} <- requirements(pilot, pilot.item),
+         true <- packet.revision == revision,
+         {:ok, evidence} <- research_evidence(pilot, phase, packet),
+         {:ok, ref} <- save_evidence(pilot, phase, evidence) do
+      {phase, revision, ref}
+    else
+      _unconfirmed -> nil
+    end
+  end
+
+  defp verify_engineering(%{run: %{phase: :planning, requirements_revision: revision}, plan: plan} = pilot) do
+    case save_evidence(pilot, :plan, plan) do
+      {:ok, ref} -> {:planning, revision, ref, [criterion(pilot.mode)]}
+      _unconfirmed -> nil
+    end
+  end
+
+  defp verify_engineering(pilot) do
+    case observe_candidate(pilot) do
+      {:ok, %{revision: _} = candidate} -> verify_candidate(pilot, candidate)
+      _unconfirmed -> nil
+    end
+  end
+
+  defp verify_candidate(%{run: %{phase: :implementation, requirements_revision: req, correction: correction} = run} = pilot, candidate) do
+    repository = fixture_repository(pilot.mode)
+
+    with {:ok, %{"base_revision" => base}} <- evidence(pilot, run, :investigation, run.investigation_ref),
+         %{^repository => %{base: ^base}} <- candidate.heads,
+         true <- is_nil(correction) or candidate != correction.artifact do
+      {:implementation, req, candidate}
+    else
+      _unconfirmed -> nil
+    end
+  end
+
+  defp verify_candidate(%{run: %{artifact: candidate, phase: :validation, requirements_revision: req}} = pilot, %{revision: rev} = candidate),
+    do: {:validation, req, rev, %{criterion(pilot.mode) => "verified-native-regression"}}
+
+  defp verify_candidate(
+         %{run: %{artifact: candidate, phase: :review, requirements_revision: req}, review: review} = pilot,
+         %{revision: rev} = candidate
+       ) do
+    with %{revision: ^rev, verdict: verdict} <- review,
+         {:ok, ref} <- save_evidence(pilot, :review, review) do
+      {:review, req, rev, {verdict, ref}}
+    else
+      _unconfirmed -> nil
+    end
+  end
+
+  defp verify_candidate(%{run: %{artifact: candidate, phase: :demo, requirements_revision: req}} = pilot, %{revision: rev} = candidate) do
+    with {:ok, _description} <- demo_description(pilot, rev),
+         {:ok, ref} <- save_evidence(pilot, :demo, pilot.demo_evidence) do
+      {:demo, req, rev, ref}
+    else
+      _unconfirmed -> nil
+    end
+  end
+
+  defp verify_candidate(_pilot, _candidate), do: nil
+
   defp checkpoint_observation(pilot, item) do
     with {:ok, workspace_id} <- Worker.workspace_id(pilot.worker, pilot.workspace),
-         {:ok, %{description: requirements}} <- fetch_jira(item.issue.description, pilot.mode),
+         {:ok, %{revision: requirements, source_revision: source_revision}} <- requirements(pilot, item),
          {:ok, policy} <- engineering_policy(pilot.mode),
          {_repository, policy_revision} <- EngineeringPolicy.identity(policy),
-         {:ok, artifact} <- observed_fixture_artifact(pilot.workspace) do
+         {:ok, artifact} <- observe_candidate(pilot) do
       {:ok,
        %{
          workspace_id: workspace_id,
-         source_revision: source_revision(item),
-         owner_id: "fixture-owner",
-         requirements_revision: digest(requirements),
+         source_revision: source_revision,
+         owner_id: owner_id(pilot),
+         requirements_revision: requirements,
          policy_revision: policy_revision,
          artifact: artifact
        }}
     end
   end
+
+  defp observe_candidate(%{engineering: true} = pilot),
+    do: Repository.observe_candidate(pilot.workspace, pilot.mode, fixture_repository(pilot.mode))
+
+  defp observe_candidate(pilot), do: observed_fixture_artifact(pilot.workspace)
 
   defp observed_fixture_artifact(workspace) do
     case File.ls(workspace) do
@@ -940,6 +1183,102 @@ defmodule SymphonyElixir.InternalPilot do
 
   defp source_revision(item), do: digest(Jason.encode!([item.team_id, item.issue.title, item.issue.description]))
 
+  defp owner_id(%{engineering: true, operator_profile: profile}), do: profile["viewer_id"]
+  defp owner_id(%{recoverable: true}), do: "fixture-owner"
+  defp owner_id(_pilot), do: nil
+
+  defp requirements(%{engineering: true, operator_profile: profile} = pilot, item) do
+    link = jira_url(pilot.mode)
+    config = %{agent: %{operator: profile, internal_pilot: elem(pilot.config, 0)}}
+    issue = item.issue
+
+    with true <- item.team_id == profile["team_id"],
+         description when is_binary(description) <- issue.description,
+         true <- jira_description?(registered_line(pilot.scope, item, description), link),
+         {:ok, record} <- OperatorIntake.registered_source(config, issue.id, link),
+         {:ok, %{description: text}} <- fetch_jira(link, pilot.mode) do
+      source = record["source"]
+      context = record["context"]
+      fields = [source["id"], source["project"], source["url"], source["revision"]]
+      revision = digest(Jason.encode!([fields, text, context]))
+      source_revision = digest(Jason.encode!([issue.id, item.team_id, issue.title, revision]))
+
+      {:ok,
+       %{
+         revision: revision,
+         source_revision: source_revision,
+         source: source,
+         context: context,
+         description: text
+       }}
+    else
+      _unconfirmed -> {:error, :operator_source_unconfirmed}
+    end
+  end
+
+  defp requirements(pilot, item) do
+    with {:ok, %{description: text}} <- fetch_jira(item.issue.description, pilot.mode) do
+      {:ok, %{revision: digest(text), source_revision: source_revision(item)}}
+    end
+  end
+
+  defp registered_line(%{review_id: review}, %{state_id: review}, description) do
+    hd(String.split(description, "\n", parts: 2))
+  end
+
+  defp registered_line(_scope, _item, description), do: description
+
+  defp source_still_bound?(%{engineering: true, run: %{source_revision: revision}} = pilot, item),
+    do: match?({:ok, %{source_revision: ^revision}}, requirements(pilot, item))
+
+  defp source_still_bound?(_pilot, _item), do: true
+
+  defp current_source?(pilot, item), do: eligible?(pilot, item) and source_still_bound?(pilot, item)
+
+  defp research_evidence(_pilot, :understanding, packet) do
+    {:ok, %{source: packet.source, acceptance: packet.description, owner_context: packet.context}}
+  end
+
+  defp research_evidence(pilot, :investigation, packet) do
+    links = Regex.scan(~r{https://[^\s<>"]+}u, packet.context || "") |> List.flatten() |> Enum.uniq()
+
+    with {:ok, base} <- Repository.baseline_revision(pilot.workspace) do
+      {:ok,
+       %{
+         repository: fixture_repository(pilot.mode),
+         baseline: Repository.context(pilot.mode),
+         base_revision: base,
+         checks: Repository.checks(pilot.mode),
+         understanding: pilot.run.understanding_ref,
+         references: Enum.map(links, &%{url: &1, status: "unverified"})
+       }}
+    end
+  end
+
+  defp save_evidence(pilot, kind, evidence), do: Evidence.put(pilot.evidence_directory, pilot.run, kind, evidence)
+
+  defp evidence(pilot, run, kind, ref),
+    do: Evidence.fetch(pilot.evidence_directory, run, kind, ref)
+
+  defp restore_handoffs(%{engineering: true} = pilot, run) do
+    with {:ok, handoffs} <- Evidence.handoffs(pilot.evidence_directory, run), do: {:ok, struct!(pilot, handoffs)}
+  end
+
+  defp restore_handoffs(pilot, _run), do: {:ok, pilot}
+
+  defp correction_handoff(%{run: %{correction: nil}}), do: {:ok, nil}
+
+  defp correction_handoff(%{run: %{correction: correction} = run} = pilot) do
+    with {:ok, candidate} when candidate == correction.artifact <- observe_candidate(pilot),
+         {:ok, %{diff: diff, revision: revision}} when revision == candidate.revision <- Repository.artifact(pilot.workspace, pilot.mode),
+         {:ok, %{"verdict" => "changes_requested", "revision" => revision, "summary" => summary}}
+         when revision == candidate.revision <- evidence(pilot, run, :review, correction.findings_ref) do
+      {:ok, %{findings: summary, rejected_revision: revision, rejected_diff: diff}}
+    else
+      _unconfirmed -> {:error, :pilot_evidence_unconfirmed}
+    end
+  end
+
   defp verify_validation(run, revision, path, criterion, check_ref) do
     # Dispatch invokes this verifier only after the fixed validation command
     # succeeds and the lease is drained. The artifact was re-read above.
@@ -953,8 +1292,12 @@ defmodule SymphonyElixir.InternalPilot do
     {:validation, run.requirements_revision, revision, %{criterion => check_ref}, receipt}
   end
 
-  defp routing(%{mode: mode, run: run} = pilot) do
+  defp routing(pilot) do
     {provider, capability, command} = phase_command(pilot)
+    routing(pilot, provider, capability, command)
+  end
+
+  defp routing(%{mode: mode, run: run} = pilot, provider, capability, command) do
     alias_name = Atom.to_string(provider)
     scope = %{project: run.project_id, repositories: [fixture_repository(mode)], data_class: "synthetic", workspace_policy: "isolated"}
     access = if run.phase == :implementation, do: :write, else: :read
@@ -973,7 +1316,7 @@ defmodule SymphonyElixir.InternalPilot do
       policy_version: run.policy_revision,
       requirements_revision: run.requirements_revision,
       workspace_id: "resolve-before-launch",
-      scope: scope,
+      scope: Map.put(scope, :access, access),
       profile_bindings: %{provider => alias_name},
       required_capabilities: [capability],
       independent_from: if(run.phase == :review, do: :codex)
@@ -988,6 +1331,18 @@ defmodule SymphonyElixir.InternalPilot do
     command_for = fn _target -> {:ok, command} end
     routing = %{request: request, profiles: [profile], availability: availability, command_for: command_for}
     native_routing(pilot, routing)
+  end
+
+  defp native_routing(%{engineering: true, mode: mode, run: %{phase: :validation, artifact: artifact}, image: image}, routing) do
+    registry = %{
+      "repository" => fixture_repository(mode),
+      "image" => image,
+      "scratch" => false,
+      "verification" => "candidate-file-sha256",
+      "checks" => %{"fixture-regression" => Repository.native_commands(mode)}
+    }
+
+    Map.put(routing, :native_validation, %{changed_paths: [artifact.ref], registry: registry})
   end
 
   defp native_routing(%{recoverable: true, run: %{phase: :validation}, image: image}, routing) do
@@ -1010,6 +1365,16 @@ defmodule SymphonyElixir.InternalPilot do
   defp profile_model(mode, :review) when mode in @independent_modes, do: "claude"
   defp profile_model(mode, :implementation) when mode in [:codex | @independent_modes], do: "codex"
   defp profile_model(_mode, _phase), do: "fixture"
+
+  defp phase_command(%{engineering: true, mode: mode, run: %{phase: phase}, image: image})
+       when phase in [:understanding, :investigation, :demo] do
+    {provider, capability, _script} = Map.fetch!(@phase_specs, phase)
+    {provider, capability, Repository.command(:planning, image, nil, mode)}
+  end
+
+  defp phase_command(%{engineering: true, mode: mode, run: %{phase: :review}, image: image, review: review}) do
+    {:claude, :review, Repository.command(:review, image, review.verdict, mode)}
+  end
 
   defp phase_command(%{mode: mode, run: %{phase: phase}, image: image, proposal: proposal}) when mode in @independent_modes do
     {provider, capability, _script} = Map.fetch!(@phase_specs, phase)
@@ -1034,6 +1399,9 @@ defmodule SymphonyElixir.InternalPilot do
   defp pilot_mode("codex"), do: :codex
   defp pilot_mode("multi_agent"), do: :multi_agent
   defp pilot_mode("api_demo"), do: :api_demo
+  defp pilot_mode("engineering_api"), do: :api_demo
+  defp pilot_mode("engineering_ui"), do: :ui_filter
+  defp pilot_mode("engineering_scope"), do: :scope_fixture
   defp pilot_mode("queue"), do: :queue
   defp pilot_mode(_default), do: :fixture
   defp jira_url(mode), do: @jira_origin <> "/browse/" <> jira_key(mode)
@@ -1043,6 +1411,7 @@ defmodule SymphonyElixir.InternalPilot do
   defp jira_key(:api_demo), do: "PILOT-4"
   defp jira_key(:ui_filter), do: "PILOT-5"
   defp jira_key(:ui_sort), do: "PILOT-6"
+  defp jira_key(:scope_fixture), do: "PILOT-7"
   defp criterion(:fixture), do: @criteria
   defp criterion(:api_demo), do: "inventory-availability-contract"
   defp criterion(mode) when mode in [:ui_filter, :ui_sort], do: "inventory-catalog-interaction"
@@ -1064,14 +1433,19 @@ defmodule SymphonyElixir.InternalPilot do
   defp fixture_repository(:fixture), do: "synthetic-linear-v1"
   defp fixture_repository(:codex), do: "personal-codex-v1"
   defp fixture_repository(:multi_agent), do: "personal-multi-agent-v1"
+  defp fixture_repository(:scope_fixture), do: "synthetic-scope-v1"
   defp fixture_repository(:api_demo), do: "personal-api-demo-v1"
   defp fixture_repository(mode) when mode in [:ui_filter, :ui_sort], do: "personal-frontend-demo-v1"
   defp jira_requirements(:fixture), do: @requirements
+  defp jira_requirements(:scope_fixture), do: "Correct inventory eligibility for affected stores. The desired behavior has not been specified."
   defp jira_requirements(repository_mode), do: Repository.requirements(repository_mode)
 
   defp configured_runners?("api_demo", {:ok, path}, :error), do: absolute?(path)
+  defp configured_runners?("engineering_api", {:ok, path}, :error), do: absolute?(path)
+  defp configured_runners?("engineering_ui", :error, {:ok, path}), do: absolute?(path)
+  defp configured_runners?("engineering_scope", :error, :error), do: true
   defp configured_runners?("queue", {:ok, api}, {:ok, frontend}), do: absolute?(api) and absolute?(frontend)
-  defp configured_runners?(mode, :error, :error), do: mode not in ["api_demo", "queue"]
+  defp configured_runners?(mode, :error, :error), do: mode not in ["api_demo", "queue" | @engineering_modes]
   defp configured_runners?(_mode, _api, _frontend), do: false
 
   defp queue_since(_mode, nil), do: {:ok, nil}
@@ -1089,6 +1463,7 @@ defmodule SymphonyElixir.InternalPilot do
   defp scoped_settings?(_mode, %{"issue_id" => issue} = settings), do: map_size(settings) == 5 and uuid?(issue)
   defp scoped_settings?(_mode, _settings), do: false
 
+  defp progress_state?(mode, progress, review) when mode in @engineering_modes, do: uuid?(progress) and progress != review
   defp progress_state?(_mode, nil, _review), do: true
   defp progress_state?("queue", progress, review), do: uuid?(progress) and progress != review
   defp progress_state?(_mode, _progress, _review), do: false
@@ -1130,7 +1505,7 @@ defmodule SymphonyElixir.InternalPilot do
     end
   end
 
-  defp pinned(config), do: {config.agent.internal_pilot, config.tracker, config.workspace, config.worker}
+  defp pinned(config), do: {config.agent.internal_pilot, config.tracker, config.workspace, config.worker, config.agent.operator}
   defp journal_scope(pilot), do: {pilot.scope.tracker.project_slug, pilot.scope.issue_id}
   defp unique_id, do: Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
   defp digest(value), do: Base.encode16(:crypto.hash(:sha256, value), case: :lower)

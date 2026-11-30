@@ -66,6 +66,14 @@ defmodule SymphonyElixir.InternalNativeChecksTest do
     assert script =~ revision
     invalid = put_in(registry["candidate"].artifact.ref, "../unbound")
     assert {:error, :invalid_native_checks} = InternalNativeChecks.prepare(policy, [], invalid)
+
+    candidate = %{artifact: artifact, commits: %{head: String.duplicate("b", 64)}}
+    registry = Map.merge(registry, %{"verification" => "candidate-file-sha256", "candidate" => candidate})
+    assert {:ok, %{command: %{argv: ["/bin/sh", "-ec", script]}}} = InternalNativeChecks.prepare(policy, [], registry)
+    assert script =~ candidate.commits.head
+    refute script =~ revision
+    invalid = put_in(registry["candidate"].commits.head, "unverified")
+    assert {:error, :invalid_native_checks} = InternalNativeChecks.prepare(policy, [], invalid)
   end
 
   test "fails closed for unknown, missing or malformed native commands", %{policy: policy} do

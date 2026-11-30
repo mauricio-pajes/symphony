@@ -106,7 +106,7 @@ defmodule SymphonyElixir.InternalCheckpoint do
       owner_id: run.owner_id,
       requirements_revision: run.requirements_revision,
       policy_revision: run.policy_revision,
-      artifact: run.artifact
+      artifact: run.artifact || (run.correction && run.correction.artifact)
     }
   end
 end
