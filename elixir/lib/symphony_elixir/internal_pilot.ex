@@ -369,7 +369,7 @@ defmodule SymphonyElixir.InternalPilot do
         %{pilot | reason: :project_recovery_required, provider_retry: nil, provider_retries: retries}
 
       delay ->
-        retry = %{due_at_ms: System.monotonic_time(:millisecond) + delay, error: reason}
+        retry = %{attempt: count + 1, due_at_ms: System.monotonic_time(:millisecond) + delay, error: reason}
         %{pilot | reason: :project_stage_waiting, provider_retry: retry, provider_retries: retries}
     end
   end
@@ -683,6 +683,8 @@ defmodule SymphonyElixir.InternalPilot do
     {%{issue.id => entry}, %{}}
   end
 
+  def rows(%__MODULE__{mode: :project, provider_retry: %{}}), do: {%{}, %{}}
+
   def rows(%__MODULE__{item: %{issue: issue}, reason: reason} = pilot) when is_atom(reason) and not is_nil(reason) do
     entry = %{
       identifier: issue.identifier,
@@ -698,7 +700,15 @@ defmodule SymphonyElixir.InternalPilot do
   def rows(_pilot), do: {%{}, %{}}
 
   @spec retry_rows(t()) :: map()
-  def retry_rows(%__MODULE__{current: %{item: %{issue: issue}, workspace: workspace}, provider_retry: %{} = retry}) do
+  def retry_rows(%__MODULE__{current: %{item: %{issue: issue}, workspace: workspace}, provider_retry: %{} = retry}),
+    do: retry_row(issue, workspace, retry)
+
+  def retry_rows(%__MODULE__{mode: :project, item: %{issue: issue}, workspace: workspace, provider_retry: %{} = retry}),
+    do: retry_row(issue, workspace, retry)
+
+  def retry_rows(_pilot), do: %{}
+
+  defp retry_row(issue, workspace, retry) do
     row = %{
       attempt: retry.attempt,
       due_at_ms: retry.due_at_ms,
@@ -710,8 +720,6 @@ defmodule SymphonyElixir.InternalPilot do
 
     %{issue.id => row}
   end
-
-  def retry_rows(_pilot), do: %{}
 
   defp running_phase(%{prepared: nil, run: %{phase: :planning}}), do: {:gemini, "Gemini is planning"}
   defp running_phase(%{prepared: nil, run: %{phase: :implementation}}), do: {:codex, "Codex is preparing the implementation"}
@@ -920,7 +928,7 @@ defmodule SymphonyElixir.InternalPilot do
   defp launch_phase(%{mode: :project, proposal: nil} = pilot, supervisor) do
     phase = pilot.run.phase
     task = Task.Supervisor.async_nolink(supervisor, fn -> {:proposal, phase, InternalProject.stage(pilot)} end)
-    %{pilot | task: task, started_at: DateTime.utc_now()}
+    %{pilot | prepared: nil, task: task, started_at: DateTime.utc_now()}
   end
 
   defp launch_phase(%{mode: :project} = pilot, supervisor), do: launch_worker(pilot, supervisor)
@@ -2056,6 +2064,8 @@ defmodule SymphonyElixir.InternalPilot do
 
     Jira.fetch_linked_issue(link, config, request_fun: request)
   end
+
+  defp hold_inactive(%{mode: :project}, :pilot_daemon_stopped), do: :pilot_daemon_stopped
 
   defp hold_inactive(pilot, reason) do
     scope = journal_scope(pilot)

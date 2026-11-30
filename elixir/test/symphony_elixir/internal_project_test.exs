@@ -1,7 +1,7 @@
 defmodule SymphonyElixir.InternalProjectTest do
   use ExUnit.Case, async: true
 
-  alias SymphonyElixir.{EngineeringPolicy, InternalPilot, InternalProject}
+  alias SymphonyElixir.{EngineeringPolicy, InternalAdmission, InternalPilot, InternalProject}
   alias SymphonyElixir.Tracker.Issue
 
   setup do
@@ -105,7 +105,8 @@ defmodule SymphonyElixir.InternalProjectTest do
   test "transient provider preparation keeps the ready checkpoint recoverable with bounded retries" do
     config = %{agent: %{internal_pilot: %{}, operator: nil}, tracker: %{}, workspace: %{}, worker: %{}}
     pinned = {config.agent.internal_pilot, config.tracker, config.workspace, config.worker, nil}
-    pilot = %InternalPilot{mode: :project, config: pinned, scope: %{issue_id: "example"}, run: %{phase: :planning}}
+    issue = %Issue{id: "example", identifier: "EX-1"}
+    pilot = %InternalPilot{mode: :project, config: pinned, scope: %{issue_id: issue.id}, item: %{issue: issue}, run: %{phase: :planning}}
 
     next =
       Enum.reduce(1..3, pilot, fn count, state ->
@@ -116,11 +117,37 @@ defmodule SymphonyElixir.InternalProjectTest do
         assert changed.task == nil
         assert changed.provider_retries.planning == count
         assert changed.journal == nil
+
+        if count < 3 do
+          assert {%{}, %{}} = InternalPilot.rows(changed)
+          assert %{"example" => %{attempt: ^count, error: "project adapter unavailable"}} = InternalPilot.retry_rows(changed)
+        else
+          assert InternalPilot.retry_rows(changed) == %{}
+        end
+
         changed
       end)
 
     assert next.reason == :project_recovery_required
     assert {:error, :project_stops_at_human_review} = InternalPilot.operator(next, "example", "qa", %{})
+  end
+
+  test "shutting down without a lease preserves the admitted project checkpoint", %{profile_file: file} do
+    root = Path.dirname(file)
+    workspaces = Path.join(root, "workspaces")
+    state = Path.join(root, "state")
+    File.mkdir!(workspaces)
+    File.mkdir!(state)
+    File.chmod!(state, 0o700)
+
+    assert {:ok, journal} = InternalAdmission.initialize(state, workspaces, "boot-a")
+    scope = {"example", "issue"}
+    assert :ok = InternalAdmission.admit(journal, scope, "run", "workspace", "checkpoint")
+    pilot = %InternalPilot{mode: :project, journal: journal, scope: %{issue_id: "issue", tracker: %{project_slug: "example"}}}
+
+    assert %{reason: :pilot_daemon_stopped} = InternalPilot.stop(pilot, :pilot_daemon_stopped)
+    assert {:ok, next_boot} = InternalAdmission.open(state, workspaces, "boot-b")
+    assert {:ok, %{status: :ready, lease: nil, checkpoint: "checkpoint"}} = InternalAdmission.lookup(next_boot, scope)
   end
 
   defp write(file, value) do
