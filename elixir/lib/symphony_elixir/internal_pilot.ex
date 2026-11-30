@@ -11,7 +11,7 @@ defmodule SymphonyElixir.InternalPilot do
 
   alias SymphonyElixir.AgentProfiles.{Availability, Profile}
   alias SymphonyElixir.AgentRouter.Request
-  alias SymphonyElixir.{InternalAdmission, InternalDispatch, InternalWorkflow, Tracker}
+  alias SymphonyElixir.{EngineeringPolicy, InternalAdmission, InternalDispatch, InternalWorkflow, Tracker}
   alias SymphonyElixir.InternalContainerWorker, as: Worker
   alias SymphonyElixir.InternalPilotInventory, as: Inventory
   alias SymphonyElixir.InternalPilotProviders, as: Providers
@@ -527,6 +527,8 @@ defmodule SymphonyElixir.InternalPilot do
     run_id = unique_id()
 
     with {:ok, %{description: requirements}} <- fetch_jira(item.issue.description, pilot.mode),
+         {:ok, policy} <- engineering_policy(pilot.mode),
+         {_repository, policy_revision} <- EngineeringPolicy.identity(policy),
          :ok <- File.mkdir(pilot.workspace),
          :ok <- seed_workspace(pilot),
          {:ok, workspace_id} <- Worker.workspace_id(pilot.worker, pilot.workspace),
@@ -537,7 +539,8 @@ defmodule SymphonyElixir.InternalPilot do
              issue_id: elem(scope, 1),
              project_id: elem(scope, 0),
              requirements_revision: digest(requirements),
-             policy_revision: policy_revision(pilot.mode),
+             policy_revision: policy_revision,
+             engineering_policy: policy,
              independent_review: pilot.mode != :codex
            }) do
       log(pilot, "read simulated Jira requirements key=#{jira_key(pilot.mode)}")
@@ -764,8 +767,8 @@ defmodule SymphonyElixir.InternalPilot do
   defp verify_repository(%{run: %{phase: :implementation, requirements_revision: requirements}}, %{revision: revision, ref: ref}),
     do: {:implementation, requirements, %{ref: ref, revision: revision}}
 
-  defp verify_repository(%{mode: mode, run: %{phase: :validation, requirements_revision: requirements}}, %{revision: revision}),
-    do: {:validation, requirements, revision, %{criterion(mode) => "offline-regression-tests"}}
+  defp verify_repository(%{mode: mode, run: %{phase: :validation} = run}, %{revision: revision, ref: path}),
+    do: verify_validation(run, revision, path, criterion(mode), "offline-regression-tests")
 
   defp verify_repository(%{run: %{phase: :review, requirements_revision: requirements}, review: %{revision: revision}}, %{revision: revision}),
     do: {:review, requirements, revision, {:approved, "claude-review:" <> revision}}
@@ -775,16 +778,29 @@ defmodule SymphonyElixir.InternalPilot do
   defp verify_artifact(%{phase: :implementation, requirements_revision: requirements}, revision),
     do: {:implementation, requirements, %{ref: "result.txt", revision: revision}}
 
-  defp verify_artifact(%{phase: :validation, requirements_revision: requirements}, revision),
-    do: {:validation, requirements, revision, %{@criteria => "fixture-content-check"}}
+  defp verify_artifact(%{phase: :validation} = run, revision),
+    do: verify_validation(run, revision, "result.txt", @criteria, "fixture-content-check")
 
   defp verify_artifact(%{phase: :review, requirements_revision: requirements}, revision),
     do: {:review, requirements, revision, {:approved, "fixture-independent-review"}}
 
+  defp verify_validation(run, revision, path, criterion, check_ref) do
+    # Dispatch invokes this verifier only after the fixed validation command
+    # succeeds and the lease is drained. The artifact was re-read above.
+    receipt = %{
+      binding: InternalWorkflow.engineering_binding(run),
+      changed_paths: [path],
+      checks: %{"fixture-regression" => %{status: :pass, ref: check_ref}},
+      waivers: %{}
+    }
+
+    {:validation, run.requirements_revision, revision, %{criterion => check_ref}, receipt}
+  end
+
   defp routing(%{mode: mode, run: run} = pilot) do
     {provider, capability, command} = phase_command(pilot)
     alias_name = Atom.to_string(provider)
-    scope = %{project: run.project_id, repositories: [policy_revision(mode)], data_class: "synthetic", workspace_policy: "isolated"}
+    scope = %{project: run.project_id, repositories: [fixture_repository(mode)], data_class: "synthetic", workspace_policy: "isolated"}
     access = if run.phase == :implementation, do: :write, else: :read
 
     profile = %Profile{
@@ -857,11 +873,25 @@ defmodule SymphonyElixir.InternalPilot do
   defp criterion(:api_demo), do: "inventory-availability-contract"
   defp criterion(mode) when mode in [:ui_filter, :ui_sort], do: "inventory-catalog-interaction"
   defp criterion(_repository_mode), do: "version-label-normalization"
-  defp policy_revision(:fixture), do: "synthetic-linear-v1"
-  defp policy_revision(:codex), do: "personal-codex-v1"
-  defp policy_revision(:multi_agent), do: "personal-multi-agent-v1"
-  defp policy_revision(:api_demo), do: "personal-api-demo-v1"
-  defp policy_revision(mode) when mode in [:ui_filter, :ui_sort], do: "personal-frontend-demo-v1"
+
+  defp engineering_policy(mode) do
+    repository = fixture_repository(mode)
+
+    rule = %{
+      "id" => "fixture-regression",
+      "guidance" => "The isolated repository's acceptance checks must pass on the candidate.",
+      "paths" => [],
+      "checks" => ["fixture-regression"]
+    }
+
+    EngineeringPolicy.select(%{"version" => "pilot-v1", "repositories" => %{repository => [rule]}}, repository)
+  end
+
+  defp fixture_repository(:fixture), do: "synthetic-linear-v1"
+  defp fixture_repository(:codex), do: "personal-codex-v1"
+  defp fixture_repository(:multi_agent), do: "personal-multi-agent-v1"
+  defp fixture_repository(:api_demo), do: "personal-api-demo-v1"
+  defp fixture_repository(mode) when mode in [:ui_filter, :ui_sort], do: "personal-frontend-demo-v1"
   defp jira_requirements(:fixture), do: @requirements
   defp jira_requirements(repository_mode), do: Repository.requirements(repository_mode)
 

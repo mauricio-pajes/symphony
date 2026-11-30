@@ -74,6 +74,25 @@ effect across retries using its original key. For transitions without a
 conditional API, record observed state before and after execution and surface
 any conflict through reconciliation.
 
+## Repository engineering checks
+
+Attach an optional repository policy to the internal run at admission.
+Pin the selected rules by content digest and require dispatch to use the
+same repository scope. The existing host verifier supplies a receipt after
+lease drain. Its binding includes the active attempt and candidate, so
+results from another issue, policy revision or workspace revision cannot
+complete validation. Required checks and criterion evidence must both pass.
+Passed and blocked reports keep the underlying results and any scoped
+operator waivers. Corrections clear the previous report and evidence.
+
+The policy chooses check IDs and review guidance. It does not execute
+commands. Command selection belongs to the trusted project runner, which
+already owns isolated execution and the native test environment. This
+keeps executable settings out of policy documents and avoids a parallel
+workflow runner. The initial receipt covers one repository and uses the
+existing artifact revision. Multi-repository approval and durable report
+recovery belong to the checkpoint extension.
+
 ## Alternatives and consequences
 
 - **External states as phases** are enough for the first increment. Multiple

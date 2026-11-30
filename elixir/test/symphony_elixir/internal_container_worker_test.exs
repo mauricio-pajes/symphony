@@ -3,6 +3,7 @@ defmodule SymphonyElixir.InternalContainerWorkerTest do
 
   alias SymphonyElixir.AgentProfiles.{Availability, Profile}
   alias SymphonyElixir.AgentRouter.Request
+  alias SymphonyElixir.EngineeringPolicy
   alias SymphonyElixir.{InternalAdmission, InternalContainerWorker, InternalDispatch, InternalWorkflow}
 
   @scope {"fixture", "issue-1"}
@@ -53,7 +54,9 @@ defmodule SymphonyElixir.InternalContainerWorkerTest do
     {:ok, journal} = InternalAdmission.initialize(fixture.state, fixture.workspace_root, @boot)
     {:ok, workspace_id} = InternalContainerWorker.workspace_id(worker, workspace)
     :ok = InternalAdmission.admit(journal, @scope, "run-1", workspace_id)
-    {:ok, run} = workflow()
+    rule = %{"id" => "contract", "paths" => ["artifact"], "checks" => ["fixture-test"], "guidance" => "Check the built response."}
+    assert {:ok, policy} = EngineeringPolicy.select(%{"version" => "1", "repositories" => %{"api" => [rule]}}, "api")
+    {:ok, run} = workflow(policy)
 
     assert {:ok, planning, plan} = prepare(run, journal, fixture, :research, @readonly)
     assert plan.decision.target.provider == :gemini
@@ -96,12 +99,22 @@ defmodule SymphonyElixir.InternalContainerWorkerTest do
 
     assert {:ok, reviewing, :dispatch} =
              InternalDispatch.settle(worker, journal, testing, check, check_result, fn ->
-               {:validation, "req-1", "rev-1", %{"response-field" => "check-1"}}
+               assert {:error, :container_missing} = InternalContainerWorker.run(worker, check.lease, 5000)
+
+               receipt = %{
+                 binding: InternalWorkflow.engineering_binding(testing),
+                 changed_paths: ["artifact"],
+                 checks: %{"fixture-test" => %{status: :pass, ref: "check-1"}},
+                 waivers: %{}
+               }
+
+               {:validation, "req-1", "rev-1", %{"response-field" => "check-1"}, receipt}
              end)
 
     assert {:ok, in_review, review} = prepare(reviewing, journal, fixture, :review, checks, :codex)
     assert review.decision.target.provider == :claude
     assert review.attempt.handoff.open_criteria == []
+    assert %{rules: [%{id: "contract", status: :pass}]} = review.attempt.handoff.engineering_report
     assert {:ok, review_result} = InternalContainerWorker.run(worker, review.lease, 5000)
 
     assert {:ok, %{phase: :human_review}, {:park, :human_review}} =
@@ -273,13 +286,16 @@ defmodule SymphonyElixir.InternalContainerWorkerTest do
     {port, os_pid}
   end
 
-  defp workflow do
+  defp workflow(policy \\ nil) do
+    revision = if policy, do: elem(EngineeringPolicy.identity(policy), 1), else: "policy-1"
+
     InternalWorkflow.new(%{
       run_id: "run-1",
       issue_id: "issue-1",
       project_id: "fixture",
       requirements_revision: "req-1",
-      policy_revision: "policy-1",
+      policy_revision: revision,
+      engineering_policy: policy,
       independent_review: true
     })
   end

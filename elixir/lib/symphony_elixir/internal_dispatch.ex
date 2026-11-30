@@ -9,7 +9,7 @@ defmodule SymphonyElixir.InternalDispatch do
   the durable record in charge of redispatch.
   """
 
-  alias SymphonyElixir.{AgentProfiles, AgentRouter, InternalAdmission, InternalWorkflow}
+  alias SymphonyElixir.{AgentProfiles, AgentRouter, EngineeringPolicy, InternalAdmission, InternalWorkflow}
   alias SymphonyElixir.AgentRouter.Request
   alias SymphonyElixir.InternalContainerWorker, as: Worker
 
@@ -36,6 +36,7 @@ defmodule SymphonyElixir.InternalDispatch do
           | {:error, term()}
   def prepare(worker, journal, workflow, boot_id, workspace, routing) do
     with {:ok, run, attempt} <- InternalWorkflow.start(workflow, boot_id),
+         :ok <- engineering_scope(run.engineering_policy, routing.request),
          {:ok, workspace_id} <- Worker.workspace_id(worker, workspace),
          {:ok, request} <- request(routing.request, attempt, workspace_id),
          {:ok, decision} <- AgentRouter.route(request, routing.profiles, routing.availability),
@@ -89,6 +90,17 @@ defmodule SymphonyElixir.InternalDispatch do
 
   defp recovery_proof(worker, attempt_id, nil), do: Worker.drain_pending(worker, attempt_id)
   defp recovery_proof(worker, attempt_id, identity), do: Worker.drain(worker, attempt_id, identity)
+
+  defp engineering_scope(nil, _request), do: :ok
+
+  defp engineering_scope(policy, %Request{scope: %{repositories: [repository]}}) do
+    case EngineeringPolicy.identity(policy) do
+      {^repository, _revision} -> :ok
+      _mismatch -> {:error, :engineering_repository_mismatch}
+    end
+  end
+
+  defp engineering_scope(_policy, _request), do: {:error, :engineering_repository_mismatch}
 
   defp request(%Request{scope: %{project: project} = scope} = request, %{project_id: project} = attempt, workspace_id) do
     access = if attempt.write_mode == :workspace_write, do: :write, else: :read

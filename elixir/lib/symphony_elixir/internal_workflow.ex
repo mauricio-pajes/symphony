@@ -7,6 +7,8 @@ defmodule SymphonyElixir.InternalWorkflow do
   results cannot approve evidence or request tracker mutations.
   """
 
+  alias SymphonyElixir.EngineeringPolicy
+
   @worker_phases [:planning, :implementation, :validation, :review]
   @max_criteria 64
   @max_reference_bytes 1024
@@ -23,6 +25,8 @@ defmodule SymphonyElixir.InternalWorkflow do
     :artifact,
     :correction,
     :review_ref,
+    :engineering_policy,
+    :engineering_report,
     phase: :planning,
     status: :ready,
     independent_review: false,
@@ -46,6 +50,7 @@ defmodule SymphonyElixir.InternalWorkflow do
           | :correction_budget_exhausted
           | :invalid_outcome
           | :unverified_phase
+          | :engineering_checks_blocked
           | :human_review
   @type artifact :: %{ref: String.t(), revision: String.t()}
   @type correction :: %{artifact: artifact(), findings_ref: String.t()}
@@ -55,6 +60,7 @@ defmodule SymphonyElixir.InternalWorkflow do
           artifact: artifact() | nil,
           correction: correction() | nil,
           review_ref: String.t() | nil,
+          engineering_report: EngineeringPolicy.report() | nil,
           criteria: [String.t()],
           open_criteria: [String.t()],
           evidence: evidence()
@@ -70,10 +76,12 @@ defmodule SymphonyElixir.InternalWorkflow do
           handoff: handoff()
         }
   @type review_verdict :: {:approved, review_ref :: String.t()} | {:changes_requested, findings_ref :: String.t()}
+  @type engineering_validation :: {:validation, String.t(), String.t(), evidence(), EngineeringPolicy.receipt()}
   @type verification ::
           {:planning, requirements_revision :: String.t(), plan_ref :: String.t(), [criterion_id :: String.t()]}
           | {:implementation, requirements_revision :: String.t(), artifact()}
           | {:validation, requirements_revision :: String.t(), artifact_revision :: String.t(), evidence()}
+          | engineering_validation()
           | {:review, requirements_revision :: String.t(), artifact_revision :: String.t(), review_verdict()}
   @type directive :: :dispatch | :retry | {:park, hold_reason()}
   @type t :: %__MODULE__{
@@ -87,6 +95,8 @@ defmodule SymphonyElixir.InternalWorkflow do
           artifact: artifact() | nil,
           correction: correction() | nil,
           review_ref: String.t() | nil,
+          engineering_policy: EngineeringPolicy.t() | nil,
+          engineering_report: EngineeringPolicy.report() | nil,
           phase: phase(),
           status: :ready | :running | {:parked, hold_reason()},
           independent_review: boolean(),
@@ -103,11 +113,12 @@ defmodule SymphonyElixir.InternalWorkflow do
   @spec new(map()) :: {:ok, t()} | {:error, :invalid_workflow}
   def new(attrs) do
     identity = Map.take(attrs, @enforce_keys)
-    policy = Map.take(attrs, [:independent_review, :retry_limit, :correction_limit])
+    policy = Map.take(attrs, [:independent_review, :retry_limit, :correction_limit, :engineering_policy])
 
     with true <- map_size(identity) == length(@enforce_keys) and Enum.all?(Map.values(identity), &reference?/1),
          run = struct!(__MODULE__, Map.merge(identity, policy)),
-         true <- is_boolean(run.independent_review) and budget?(run.retry_limit) and budget?(run.correction_limit) do
+         true <- is_boolean(run.independent_review) and budget?(run.retry_limit) and budget?(run.correction_limit),
+         true <- engineering_policy?(run.engineering_policy, run.policy_revision) do
       {:ok, run}
     else
       false -> {:error, :invalid_workflow}
@@ -118,6 +129,7 @@ defmodule SymphonyElixir.InternalWorkflow do
   @spec start(t(), String.t()) :: {:ok, t(), attempt()} | {:error, :not_dispatchable | :invalid_boot_id}
   def start(%__MODULE__{status: :ready, phase: phase} = run, boot_id) when phase in @worker_phases do
     if reference?(boot_id) do
+      run = if phase == :validation, do: %{run | engineering_report: nil}, else: run
       generation = run.generation + 1
       id = {run.run_id, boot_id, generation}
 
@@ -180,11 +192,40 @@ defmodule SymphonyElixir.InternalWorkflow do
       artifact: run.artifact,
       correction: run.correction,
       review_ref: run.review_ref,
+      engineering_report: run.engineering_report,
       criteria: run.criteria,
       open_criteria: Enum.reject(run.criteria, &Map.has_key?(run.evidence, &1)),
       evidence: run.evidence
     }
   end
+
+  @doc "Binds a host engineering receipt to the active validation attempt."
+  @spec engineering_binding(t()) :: EngineeringPolicy.binding() | nil
+  def engineering_binding(
+        %__MODULE__{
+          phase: :validation,
+          status: :running,
+          active_attempt: attempt_id,
+          artifact: %{revision: revision},
+          engineering_policy: policy
+        } = run
+      )
+      when not is_nil(policy) do
+    {repository, policy_revision} = EngineeringPolicy.identity(policy)
+
+    %{
+      run_id: run.run_id,
+      attempt_id: attempt_id,
+      issue_id: run.issue_id,
+      project_id: run.project_id,
+      repository: repository,
+      policy_revision: policy_revision,
+      requirements_revision: run.requirements_revision,
+      artifact_revision: revision
+    }
+  end
+
+  def engineering_binding(%__MODULE__{}), do: nil
 
   defp reduce_outcome(run, %{version: 1, status: :succeeded}, verification), do: advance(run, verification)
 
@@ -219,17 +260,21 @@ defmodule SymphonyElixir.InternalWorkflow do
     end
   end
 
-  defp advance(%{phase: :validation, requirements_revision: req, artifact: %{revision: work}} = run, {:validation, req, work, evidence}) do
-    if verified_criteria?(run.criteria, evidence) do
-      validated = %{run | evidence: evidence}
+  defp advance(
+         %{phase: :validation, requirements_revision: req, artifact: %{revision: work}, engineering_policy: nil} = run,
+         {:validation, req, work, evidence}
+       ),
+       do: finish_validation(run, evidence)
 
-      if run.independent_review do
-        dispatch(validated, :review)
-      else
-        parked(%{validated | phase: :human_review}, :human_review)
-      end
-    else
-      parked(run, :unverified_phase)
+  defp advance(
+         %{phase: :validation, requirements_revision: req, artifact: %{revision: work}} = run,
+         {:validation, req, work, evidence, receipt}
+       )
+       when not is_nil(run.engineering_policy) do
+    case EngineeringPolicy.evaluate(run.engineering_policy, engineering_binding(run), receipt) do
+      {:ok, report} -> finish_validation(%{run | engineering_report: report}, evidence)
+      {:blocked, report} -> parked(%{run | engineering_report: report}, :engineering_checks_blocked)
+      {:error, :invalid_engineering_receipt} -> parked(%{run | engineering_report: nil}, :unverified_phase)
     end
   end
 
@@ -245,6 +290,14 @@ defmodule SymphonyElixir.InternalWorkflow do
   end
 
   defp advance(run, _verification), do: parked(run, :unverified_phase)
+
+  defp finish_validation(run, evidence) do
+    cond do
+      not verified_criteria?(run.criteria, evidence) -> parked(run, :unverified_phase)
+      run.independent_review -> dispatch(%{run | evidence: evidence}, :review)
+      true -> parked(%{run | phase: :human_review, evidence: evidence}, :human_review)
+    end
+  end
 
   defp correct(
          %{phase: :review, requirements_revision: req, artifact: %{revision: work} = artifact} = run,
@@ -276,6 +329,7 @@ defmodule SymphonyElixir.InternalWorkflow do
          artifact: nil,
          correction: nil,
          review_ref: nil,
+         engineering_report: nil,
          criteria: [],
          evidence: %{},
          retries: 0,
@@ -295,7 +349,10 @@ defmodule SymphonyElixir.InternalWorkflow do
   defp dispatch(run, next), do: {:ok, %{run | phase: next, status: :ready, active_attempt: nil, retries: 0}, :dispatch}
   defp parked(run, reason), do: {:ok, hold(run, reason), {:park, reason}}
   defp hold(run, reason), do: %{run | status: {:parked, reason}, active_attempt: nil}
-  defp clear_artifact(run), do: %{run | artifact: nil, review_ref: nil, evidence: %{}}
+  defp clear_artifact(run), do: %{run | artifact: nil, review_ref: nil, engineering_report: nil, evidence: %{}}
+
+  defp engineering_policy?(nil, _revision), do: true
+  defp engineering_policy?(policy, revision), do: EngineeringPolicy.pinned?(policy, revision)
 
   defp criteria?(criteria) when is_list(criteria) and criteria != [] and length(criteria) <= @max_criteria do
     Enum.all?(criteria, &reference?/1) and Enum.uniq(criteria) == criteria

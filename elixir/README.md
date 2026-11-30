@@ -406,6 +406,48 @@ worker uses an existing image with no implicit volumes. The daemon's
 regular tracker dispatch remains in use for normal workflows. See the
 [local container lease ADR](../docs/adr-0006-local-container-leases.md).
 
+### Repository engineering checks
+
+An internal run can pin a versioned engineering policy for one admitted
+repository. The synthetic pilot uses this gate with its existing offline
+checks. A successful worker outcome still needs a host validation receipt.
+Missing or failed required checks park the run before independent review
+or Human Review. The handoff carries applicable advisory items and the
+observed results.
+
+An operator-owned JSON catalog uses exact repository keys and normalized
+repository-relative path prefixes. An empty path list applies everywhere.
+An empty check list makes a rule advisory.
+
+```json
+{
+  "version": "v1",
+  "repositories": {
+    "example/store": [
+      {
+        "id": "quote-contract",
+        "paths": ["src/quotes"],
+        "checks": ["quote-regression"],
+        "guidance": "Exercise the standard and discounted quote paths."
+      }
+    ]
+  }
+}
+```
+
+The host uses `EngineeringPolicy.load/2` and `required_checks/2` to
+select the policy and list the named verifiers for observed changed paths.
+The host maps check IDs to vetted producers and collects their results
+on the admitted candidate. Carry both paths of a rename when determining
+scope. The receipt binds check references and operator waivers to the
+active attempt, repository, requirements, policy and artifact. Keep the
+catalog, log references, and waiver authority outside agent-controlled
+workspaces. Settlement verifies the receipt after the container drains.
+
+For additional repositories, admission and native verifier bindings
+belong to the project integration. See the
+[internal workflow ADR](../docs/adr-0003-internal-workflow.md#repository-engineering-checks).
+
 ### Minimal workflow example
 
 Minimal example:
