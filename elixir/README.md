@@ -833,7 +833,7 @@ evidence for each criterion, and reads back the attachment on the same card
 before moving it to Human Review. It preserves failures in the result for
 human review.
 
-The recorder needs an authenticated desktop session and the intended test
+The recorder needs an authenticated client session and the intended test
 fixtures. The daemon reserves the recording before invoking it. A restart
 can recover an existing valid receipt. An interrupted recording without
 a valid receipt waits for inspection of the fixture and any partial
@@ -860,6 +860,34 @@ browser recorder, preflight should run from the same host and against
 the same browser profile or isolated context the recorder will use.
 Use an isolated browser for page capture. If the video requires a native
 OS cursor, use a dedicated desktop session on the recording host.
+
+For Hoppscotch page recordings, `support/hoppscotch_browser.cjs` provides a
+background Chrome runner. It renders the same white pointer as the
+Stockroom walkthrough at the position of real Playwright mouse events.
+Give the runner a private JSON file containing the Hoppscotch `url`, the
+absolute path to the installed `playwright` module and the filename
+`scenario` of an operator-owned CommonJS module in the same directory.
+Set `channel` to `chromium` to use Playwright's managed browser. It defaults
+to the system Chrome executable.
+The directory and files use modes `0700` and `0600` respectively. Use a
+separate directory for each account or environment. Its dedicated
+`chrome` directory persists the normal browser session across runs.
+
+Run the script with `check CONFIG` before reserving a QA attempt. The
+scenario's `check(page)` confirms the signed-in account, workspace and
+environment and performs a read-only credential check. It returns
+`ready` or a blocker status. `enroll CONFIG` opens the dedicated browser
+for normal sign-in and is an explicit operator action. Keep endpoint
+secrets in the credential store or the client's private environment.
+
+A trusted recorder can call `record CONFIG ABSOLUTE_OUTPUT.webm`.
+Its scenario's `record(page, { pointAt, click })` performs and validates
+the approved steps in the actual client. Reject an unexpected response,
+page or fixture. Verify the finished take and publish it through the
+existing recorder contract above. The browser runner does not publish
+media itself. Bind the private scenario and its expected fixture to the
+pinned host launcher. Keep setup, authentication widgets and sensitive
+responses out of the evidence.
 
 Use the on-demand commands below for private preparation and profile
 diagnostics.
