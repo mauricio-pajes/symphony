@@ -780,6 +780,45 @@ with synthetic tracker, provider, PR, check and environment responses. It
 tests missing gates, lost acknowledgements at Ready for Test and QA,
 restart recovery, readiness withdrawal and renewed Human Review.
 
+### Assigned QA
+
+Use the on-demand planning entry point when you are reviewing another
+engineer's delivery. It uses the same enrolled profiles as internal project
+work and gives the diff analysis, scenario planning, and independent
+coverage audit to three distinct providers. It reads a private snapshot
+and produces an `awaiting_recording` packet for interactive execution.
+See [ADR 0014](../docs/adr-0014-assigned-qa.md).
+
+```bash
+./bin/symphony assigned-qa check /absolute/private/WORKFLOW.md /absolute/private/request.json
+./bin/symphony assigned-qa prepare /absolute/private/WORKFLOW.md /absolute/private/request.json
+```
+
+Use a dedicated private workflow with a `memory` tracker and a private QA
+workspace root. A run directory under that root holds `assigned-qa-plan.json`
+and provider audit records. Give the JSON file mode `0600` and its directory
+and the run directory mode `0700`. The request contains these fields:
+
+| Field | Contents |
+| --- | --- |
+| `workspace` | Absolute path to the run directory |
+| `enrollment` | Absolute path to the private provider registry |
+| `runner` | Absolute path to an operator-owned executable that invokes `support/project_repository.py "$@"` |
+| `scope` | The enrolled `project`, `repositories`, and `data_class` |
+| `source` | `ticket`, `candidate`, `deployed_build`, `deployment_evidence`, `environment`, `original_demo`, `demo_observations`, `diff`, and an array of `criteria` |
+
+Record the actual build provenance and observed demo resources in the
+snapshot. Keep credentials, tokens, and customer records out of these inputs.
+`check` probes identity and scope without sending the source snapshot to a
+model. `prepare` also checks identities immediately before each model call.
+The command accepts local, test, sandbox, and staging environments.
+
+The current entry point ends at the interactive handoff. To collect recorded
+evidence, an authenticated desktop executor needs access to the same client,
+collection or screen and the intended test fixtures. Keep blocked cases
+explicit, and confirm the build before comparing the recorded result to
+the expected outcome. A plan or the author's demo is review input.
+
 ### Minimal workflow example
 
 Minimal example:

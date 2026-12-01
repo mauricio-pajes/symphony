@@ -424,3 +424,7 @@ Use this exact structure for the persistent workpad comment and keep it updated 
 For enrolled project pilots, the selected Linear issue description includes a
 managed phase checklist and an excerpt of verified understanding after its Jira
 link. Symphony updates this section before starting each phase.
+
+Use the separate `assigned-qa` command for another engineer's ticket. Its
+private planning packet includes the candidate and original demo observations.
+Interactive QA evidence requires actual execution against the intended build.
