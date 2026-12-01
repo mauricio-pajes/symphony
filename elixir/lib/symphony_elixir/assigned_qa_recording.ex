@@ -8,11 +8,19 @@ defmodule SymphonyElixir.AssignedQARecording do
   @video "assigned-qa.mp4"
   @intent "assigned-qa-recording"
   @sha ~r/\A[0-9a-f]{64}\z/
+  @preflight_timeout_ms 30_000
+  @preflight_blockers ~w(vpn_unavailable session_missing credential_missing credential_rejected environment_mismatch executor_unavailable)
 
   @spec valid_profile?(term()) :: boolean()
   def valid_profile?(nil), do: true
 
-  def valid_profile?(%{"path" => path, "sha256" => sha} = profile) when map_size(profile) == 2 and is_binary(path) and is_binary(sha) do
+  def valid_profile?(%{"preflight" => preflight} = profile) do
+    valid_executable?(Map.delete(profile, "preflight")) and valid_executable?(preflight)
+  end
+
+  def valid_profile?(profile), do: valid_executable?(profile)
+
+  defp valid_executable?(%{"path" => path, "sha256" => sha} = profile) when map_size(profile) == 2 and is_binary(path) and is_binary(sha) do
     with :absolute <- Path.type(path),
          true <- Regex.match?(@sha, sha),
          {:ok, %File.Stat{type: :regular, links: 1, mode: mode, size: size}} <- File.lstat(path),
@@ -24,12 +32,12 @@ defmodule SymphonyElixir.AssignedQARecording do
     end
   end
 
-  def valid_profile?(_profile), do: false
+  defp valid_executable?(_profile), do: false
 
   @spec reserved?(Path.t()) :: boolean()
   def reserved?(workspace), do: match?({:ok, _}, File.lstat(Path.join(workspace, @intent)))
 
-  @spec execute(nil | map(), Path.t(), map()) :: {:ok, map()} | {:error, atom()}
+  @spec execute(nil | map(), Path.t(), map()) :: {:ok, map()} | {:error, atom() | {:qa_recording_preflight, String.t()}}
   def execute(nil, _workspace, _plan), do: {:error, :qa_recording_waiting}
 
   def execute(profile, workspace, plan) do
@@ -37,11 +45,39 @@ defmodule SymphonyElixir.AssignedQARecording do
     receipt = Path.join(workspace, @receipt)
 
     with true <- valid_profile?(profile),
+         :ok <- preflight(profile, workspace, intent, plan),
          :ok <- launch_or_recover(profile["path"], workspace, intent, receipt, plan),
          {:ok, result} <- verify_receipt(workspace, receipt, plan) do
       {:ok, result}
     else
+      {:error, {:qa_recording_preflight, _reason}} = error -> error
+      {:error, :qa_recording_preflight_unconfirmed} = error -> error
       _invalid -> {:error, :qa_recording_unconfirmed}
+    end
+  end
+
+  defp preflight(%{"preflight" => %{"path" => path}}, workspace, intent, plan) do
+    case File.lstat(intent) do
+      {:error, :enoent} -> run_preflight(path, workspace, plan)
+      _reserved_or_unavailable -> :ok
+    end
+  end
+
+  defp preflight(_profile, _workspace, _intent, _plan), do: :ok
+
+  defp run_preflight(path, workspace, plan) do
+    source = plan |> Map.get("source", %{}) |> Map.take(~w(ticket candidate deployed_build environment))
+    context = plan |> Map.take(["source_revision"]) |> Map.put("source", source)
+
+    with {:ok, result} <- HeadlessAgent.isolated(:project_runner, [path, workspace], workspace, Jason.encode!(context), @preflight_timeout_ms),
+         {:ok, %{"status" => status} = report} when map_size(report) == 1 <- Jason.decode(result) do
+      case status do
+        "ready" -> :ok
+        blocker when blocker in @preflight_blockers -> {:error, {:qa_recording_preflight, blocker}}
+        _unknown -> {:error, :qa_recording_preflight_unconfirmed}
+      end
+    else
+      _unconfirmed -> {:error, :qa_recording_preflight_unconfirmed}
     end
   end
 

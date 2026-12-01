@@ -805,6 +805,9 @@ agent:
     recorder:
       path: /absolute/private/interactive-qa-runner
       sha256: sha256-of-the-runner
+      preflight:
+        path: /absolute/private/qa-recorder-preflight
+        sha256: sha256-of-the-preflight
 server:
   host: 127.0.0.1
 ```
@@ -834,6 +837,28 @@ fixtures. The daemon reserves the recording before invoking it. A restart
 can recover an existing valid receipt. An interrupted recording without
 a valid receipt waits for inspection of the fixture and any partial
 effects before another attempt.
+
+The optional, separately pinned `recorder.preflight` runs before the
+recording reservation. It receives the workspace path and a JSON object
+with the source revision, ticket, candidate, deployment and environment
+through the recorder's input interface, with a 30-second deadline.
+The trusted host program checks access read-only and emits a single line
+such as `{"type":"project","result":{"status":"ready"}}`. Supported blocker
+statuses are `vpn_unavailable`, `session_missing`, `credential_missing`,
+`credential_rejected`, `environment_mismatch`, and `executor_unavailable`.
+Report a blocker with exit status zero to distinguish it from an invalid
+probe. Symphony reports fixed text for each status and discards arbitrary
+diagnostics. An existing reservation takes precedence over preflight
+so an earlier attempt is reconciled without repeating its actions.
+
+Use the host's approved credential store. Resolve the expected account,
+workspace and staging environment, then make a read-only request that
+requires the intended credential. Keep tokens, browser state and raw
+responses out of the plan, probe output and recorded window. For a
+browser recorder, preflight should run from the same host and against
+the same browser profile or isolated context the recorder will use.
+Use an isolated browser for page capture. If the video requires a native
+OS cursor, use a dedicated desktop session on the recording host.
 
 Use the on-demand commands below for private preparation and profile
 diagnostics.

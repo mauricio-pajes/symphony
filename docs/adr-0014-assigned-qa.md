@@ -44,7 +44,10 @@ recorded build, original demo, and approved case identifiers. Do not repeat
 interrupted writes automatically. Reobserve the build before accepting a
 recording and flag changes during verification.
 
-Use an operator-enrolled recorder with a pinned executable digest. Persist
+Use an operator-enrolled recorder with a pinned executable digest.
+Allow a separately pinned host check to verify staging access read-only
+before the reservation. Report an allowlisted blocker until the host is
+ready. Keep the check outside recovery of existing reservations. Persist
 the source-bound recording reservation before launching the runner. Recover
 the runner's receipt by checking build identity, case coverage, video
 timestamp ranges, and the local MP4 hash and format. Send the personal card

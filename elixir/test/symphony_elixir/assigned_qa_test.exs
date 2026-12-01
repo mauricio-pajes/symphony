@@ -1,7 +1,7 @@
 defmodule SymphonyElixir.AssignedQATest do
   use ExUnit.Case, async: false
 
-  alias SymphonyElixir.{AssignedQACLI, Workflow}
+  alias SymphonyElixir.{AssignedQACLI, AssignedQARecording, Workflow}
 
   @providers ~w(codex gemini claude)
   @key String.duplicate("a", 64)
@@ -119,6 +119,52 @@ defmodule SymphonyElixir.AssignedQATest do
     executable(qa.request.runner, ~s(printf '%s\n' '{"type":"project","result":{"summary":""}}'))
     assert {:error, {:qa_analysis_unconfirmed, :diff}} = AssignedQACLI.run(["prepare", qa.workflow, qa.request_file])
   end
+
+  test "a credential failure leaves the recording unreserved until access is restored", qa do
+    :ok = Workflow.set_workflow_file_path(qa.workflow)
+    preflight = Path.join(Path.dirname(qa.workflow), "recording-preflight")
+
+    executable(preflight, ~S"""
+    if [ -f "$1/access-ready" ]; then status=ready; else status=credential_rejected; fi
+    printf '{"type":"project","result":{"status":"%s"}}\n' "$status"
+    """)
+
+    executable(qa.request.runner, ~S(touch "$1/recorder-started"))
+    profile = Map.put(pin(qa.request.runner), "preflight", pin(preflight))
+    plan = %{"source_revision" => "bound-revision", "source" => %{"deployed_build" => "test-build", "criteria" => ["An observed case"]}}
+
+    assert {:error, {:qa_recording_preflight, "credential_rejected"}} = AssignedQARecording.execute(profile, qa.workspace, plan)
+    refute AssignedQARecording.reserved?(qa.workspace)
+    refute File.exists?(Path.join(qa.workspace, "recorder-started"))
+
+    File.touch!(Path.join(qa.workspace, "access-ready"))
+    assert {:error, :qa_recording_unconfirmed} = AssignedQARecording.execute(profile, qa.workspace, plan)
+    assert AssignedQARecording.reserved?(qa.workspace)
+    assert File.exists?(Path.join(qa.workspace, "recorder-started"))
+
+    File.rm!(Path.join(qa.workspace, "access-ready"))
+    File.rm!(Path.join(qa.workspace, "recorder-started"))
+    assert {:error, :qa_recording_unconfirmed} = AssignedQARecording.execute(profile, qa.workspace, plan)
+    refute File.exists?(Path.join(qa.workspace, "recorder-started"))
+  end
+
+  test "requires the preflight digest and never relays unrecognized output", qa do
+    :ok = Workflow.set_workflow_file_path(qa.workflow)
+    preflight = Path.join(Path.dirname(qa.workflow), "recording-preflight")
+    executable(preflight, ~s(printf '%s\n' '{"type":"project","result":{"status":"unexpected diagnostic"}}'))
+    profile = Map.put(pin(qa.request.runner), "preflight", pin(preflight))
+
+    assert AssignedQARecording.valid_profile?(pin(qa.request.runner))
+    assert {:error, :qa_recording_preflight_unconfirmed} = AssignedQARecording.execute(profile, qa.workspace, %{})
+    refute AssignedQARecording.reserved?(qa.workspace)
+
+    File.write!(preflight, "# changed", [:append])
+    refute AssignedQARecording.valid_profile?(profile)
+    assert {:error, :qa_recording_unconfirmed} = AssignedQARecording.execute(profile, qa.workspace, %{})
+    refute AssignedQARecording.reserved?(qa.workspace)
+  end
+
+  defp pin(path), do: %{"path" => path, "sha256" => Base.encode16(:crypto.hash(:sha256, File.read!(path)), case: :lower)}
 
   defp create_probe(path, key) do
     executable(path, """

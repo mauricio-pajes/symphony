@@ -430,3 +430,7 @@ The daemon selects Todo and In Progress cards that carry the enrolled
 QA label in its configured Linear team and project. It reads the private
 request bound to the card's Jira link and requires a recorded receipt
 against the intended build before projecting Human Review.
+Configure an optional pinned recorder preflight to check the assigned
+host's staging access before reserving a recording. If access is blocked,
+show the reported prerequisite and retry the check without replaying
+any QA actions.

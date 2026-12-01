@@ -234,6 +234,13 @@ defmodule SymphonyElixir.AssignedQAQueue do
 
   defp message(:qa_recording_waiting), do: "Plan ready. Waiting for an enrolled interactive recording session."
   defp message(:invalid_private_qa_request), do: "Waiting for the private Jira, change and demo snapshot."
+  defp message({:qa_recording_preflight, "vpn_unavailable"}), do: "Waiting for the recording host to reach the staging network. Check its VPN."
+  defp message({:qa_recording_preflight, "session_missing"}), do: "Waiting for sign-in on the enrolled recording host."
+  defp message({:qa_recording_preflight, "credential_missing"}), do: "Waiting for the staging credential in the recording host's approved store."
+  defp message({:qa_recording_preflight, "credential_rejected"}), do: "The staging service rejected the credential. Renew access on the recording host."
+  defp message({:qa_recording_preflight, "environment_mismatch"}), do: "The recording host's workspace, environment or fixture did not match the QA plan."
+  defp message({:qa_recording_preflight, "executor_unavailable"}), do: "Waiting for the enrolled recording host or browser to become available."
+  defp message(:qa_recording_preflight_unconfirmed), do: "The recording host's preflight did not return a valid result. Check the private runner configuration."
   defp message(:qa_recording_unconfirmed), do: "Blocked. The last recording attempt needs inspection before any replay."
   defp message(:qa_attachment_unconfirmed), do: "Blocked. Linear did not find the verified QA video attached to this card."
   defp message(:qa_linear_unavailable), do: "Waiting for Linear to respond so Symphony can verify the QA card."
