@@ -820,13 +820,14 @@ It should reproduce the cases in the original application or collection
 and save `assigned-qa.mp4` and an atomically written, mode `0600`
 `assigned-qa-receipt.json` at the workspace root. The receipt includes
 `source_revision`, `build_before`, `build_after`, `cursor_visible`,
-`video_sha256` and `cases`. Each case records the exact `criterion`,
+`video_sha256`, `video_url`, `attachment_id` and `cases`. Each case records the exact `criterion`,
 `outcome` (passed or failed), `observed`, `start_ms` and `end_ms`.
-Use `video_url` for a private Linear asset only when the recorder has
-confirmed that the stored asset matches the local video. The daemon
-checks the local MP4 with `ffprobe` and requires evidence for each criterion
-before moving the personal card to Human Review. It preserves failures
-in the result for human review.
+The recorder writes the receipt after uploading the private video to Linear,
+verifying that the stored asset matches the local video, and attaching that
+asset to the QA card. The daemon checks the local MP4 with `ffprobe`, requires
+evidence for each criterion, and reads back the attachment on the same card
+before moving it to Human Review. It preserves failures in the result for
+human review.
 
 The recorder needs an authenticated desktop session and the intended test
 fixtures. The daemon reserves the recording before invoking it. A restart

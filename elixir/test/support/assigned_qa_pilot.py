@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 import urllib.request
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 
 TEAM, LABEL, TODO, PROGRESS, REVIEW = (str(uuid4()) for _ in range(5))
@@ -47,6 +47,7 @@ def setup_runner(root):
     path = root / "record"
     executable(path, """#!/usr/bin/env python3
 import hashlib, json, pathlib, sys
+from uuid import NAMESPACE_URL, uuid5
 root = pathlib.Path(sys.argv[1])
 plan = json.load(sys.stdin)
 with (root / "recorder-called").open("x") as called:
@@ -55,7 +56,9 @@ video = b"synthetic video fixture"
 (root / "assigned-qa.mp4").write_bytes(video)
 case = {"criterion": plan["source"]["criteria"][0], "outcome": "passed", "observed": "Result observed", "start_ms": 0, "end_ms": 500}
 receipt = {"source_revision": plan["source_revision"], "build_before": "test-build", "build_after": "test-build",
-           "cursor_visible": True, "video_sha256": hashlib.sha256(video).hexdigest(), "cases": [case]}
+           "cursor_visible": True, "video_sha256": hashlib.sha256(video).hexdigest(), "cases": [case],
+           "attachment_id": str(uuid5(NAMESPACE_URL, root.name)),
+           "video_url": f"https://uploads.linear.app/{root.name}/qa.mp4"}
 receipt_file = root / "assigned-qa-receipt.json"
 receipt_file.write_text(json.dumps(receipt))
 receipt_file.chmod(0o600)
@@ -96,6 +99,8 @@ printf '%s\n' '{"type":"project","result":{"summary":"Coverage note"}}'
 
 class TrackerHandler(BaseHTTPRequestHandler):
     cards = {}
+    attachments = {}
+    checked_attachments = set()
 
     def log_message(self, *_args):
         pass
@@ -110,10 +115,17 @@ class TrackerHandler(BaseHTTPRequestHandler):
             data = {"issue": self.cards[args["id"]],
                     "progress": {**state(PROGRESS, "In Progress"), "type": "started", "team": {"id": TEAM}},
                     "review": {**state(REVIEW, "Human Review"), "type": "started", "team": {"id": TEAM}}}
+        elif "SymphonyAssignedQAAttachment" in query:
+            attachment = self.attachments.get(args["id"])
+            if attachment:
+                self.checked_attachments.add(attachment["issue"]["id"])
+            data = {"attachments": {"nodes": [attachment] if attachment else []}}
         elif "SymphonyAssignedQAUpdate" in query:
             item = self.cards[args["id"]]
             fields = args["input"]
             new_state = fields["stateId"]
+            if new_state == REVIEW:
+                assert item["id"] in self.checked_attachments
             self.cards[item["id"]] = {**item, "description": fields["description"],
                                       "state": state(new_state, "In Progress" if new_state == PROGRESS else "Human Review")}
             data = {"issueUpdate": {"success": True, "issue": {"id": item["id"]}}}
@@ -132,11 +144,21 @@ def main():
     with tempfile.TemporaryDirectory(prefix="symphony-assigned-qa-") as directory, tracker:
         root = Path(directory)
         (root / "jobs").mkdir()
-        tags = [issue("QA-1"), issue("QA-2", tagged=False), issue("QA-3")]
+        tags = [issue("QA-1"), issue("QA-2", tagged=False), issue("QA-3"), issue("QA-4"), issue("QA-5"), issue("QA-6")]
         TrackerHandler.cards = {item["id"]: item for item in tags}
-        first, untagged, interrupted = [item["id"] for item in tags]
+        first, untagged, interrupted, unattached, wrong_card, wrong_url = [item["id"] for item in tags]
+        def attachment(issued_for, attached_to, filename):
+            identifier = str(uuid5(NAMESPACE_URL, issued_for))
+            return identifier, {"id": identifier, "url": f"https://uploads.linear.app/{issued_for}/{filename}",
+                                "issue": {"id": attached_to}}
+        TrackerHandler.attachments = dict([attachment(first, first, "qa.mp4"), attachment(wrong_card, untagged, "qa.mp4"),
+                                           attachment(wrong_url, wrong_url, "other.mp4")])
+        TrackerHandler.checked_attachments.clear()
         workspace = setup_case(root, tags[0])
         pending = setup_case(root, tags[2])
+        setup_case(root, tags[3])
+        setup_case(root, tags[4])
+        setup_case(root, tags[5])
         (pending / "assigned-qa-recording").mkdir()
         recorder, sha = setup_runner(root)
         executable(root / "ffprobe", """#!/bin/sh
@@ -186,8 +208,10 @@ Fixture.
                     try:
                         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v1/state", timeout=1) as response:
                             snapshot = json.load(response)
-                        if (TrackerHandler.cards[first]["state"]["id"] == REVIEW and
-                                any(row["issue_id"] == interrupted for row in snapshot["blocked"])):
+                        waiting = {row["issue_id"]: row["error"] for row in snapshot["blocked"]}
+                        if (TrackerHandler.cards[first]["state"]["id"] == REVIEW and interrupted in waiting and
+                                all("did not find the verified QA video" in waiting.get(ident, "")
+                                    for ident in (unattached, wrong_card, wrong_url))):
                             break
                     except OSError:
                         pass
@@ -196,6 +220,7 @@ Fixture.
                     raise AssertionError(log.read_text()[-6_000:])
                 assert TrackerHandler.cards[untagged]["state"]["id"] == TODO
                 assert TrackerHandler.cards[interrupted]["state"]["id"] == PROGRESS
+                assert all(TrackerHandler.cards[ident]["state"]["id"] == PROGRESS for ident in (unattached, wrong_card, wrong_url))
                 assert not (pending / "recorder-called").exists()
                 assert (workspace / "recorder-called").is_file()
                 assert "1 cases, 0 failed" in TrackerHandler.cards[first]["description"]

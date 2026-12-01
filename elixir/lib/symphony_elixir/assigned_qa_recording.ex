@@ -2,7 +2,7 @@ defmodule SymphonyElixir.AssignedQARecording do
   @moduledoc "Reserves an interactive QA attempt and verifies the recorder's durable evidence."
 
   import Bitwise, only: [band: 2]
-  alias SymphonyElixir.{HeadlessAgent, InternalPilotInventory}
+  alias SymphonyElixir.{HeadlessAgent, InternalPilotInventory, OperatorAccess}
 
   @receipt "assigned-qa-receipt.json"
   @video "assigned-qa.mp4"
@@ -25,6 +25,9 @@ defmodule SymphonyElixir.AssignedQARecording do
   end
 
   def valid_profile?(_profile), do: false
+
+  @spec reserved?(Path.t()) :: boolean()
+  def reserved?(workspace), do: match?({:ok, _}, File.lstat(Path.join(workspace, @intent)))
 
   @spec execute(nil | map(), Path.t(), map()) :: {:ok, map()} | {:error, atom()}
   def execute(nil, _workspace, _plan), do: {:error, :qa_recording_waiting}
@@ -82,12 +85,14 @@ defmodule SymphonyElixir.AssignedQARecording do
            "build_after" => ^build,
            "cursor_visible" => true,
            "video_sha256" => sha,
+           "video_url" => asset,
+           "attachment_id" => attachment_id,
            "cases" => cases
          } <- receipt,
          {:ok, duration} <- verify_video(video, sha),
          true <- verified_cases?(criteria, cases, duration),
-         {:ok, asset} <- asset(receipt["video_url"]) do
-      {:ok, %{cases: length(cases), failures: Enum.count(cases, &(&1["outcome"] == "failed")), video: asset}}
+         true <- InternalPilotInventory.asset?(asset) and OperatorAccess.uuid?(attachment_id) do
+      {:ok, %{cases: length(cases), failures: Enum.count(cases, &(&1["outcome"] == "failed")), video: asset, attachment_id: attachment_id}}
     end
   end
 
@@ -138,9 +143,6 @@ defmodule SymphonyElixir.AssignedQARecording do
   end
 
   defp verified_case?(_case, _duration), do: false
-
-  defp asset(nil), do: {:ok, nil}
-  defp asset(url), do: if(InternalPilotInventory.asset?(url), do: {:ok, url}, else: :error)
 
   defp digest(bytes), do: :crypto.hash(:sha256, bytes) |> Base.encode16(case: :lower)
 end

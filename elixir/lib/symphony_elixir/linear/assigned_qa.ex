@@ -26,6 +26,14 @@ defmodule SymphonyElixir.Linear.AssignedQA do
   }
   """
 
+  @attachment """
+  query SymphonyAssignedQAAttachment($id: ID!) {
+    attachments(first: 1, filter: {id: {eq: $id}}) {
+      nodes { id url issue { id } }
+    }
+  }
+  """
+
   @spec candidates(map()) :: {:ok, [map()]} | {:error, atom()}
   def candidates(scope), do: candidates(scope, nil, [])
 
@@ -50,6 +58,15 @@ defmodule SymphonyElixir.Linear.AssignedQA do
     case read(scope, issue["id"]) do
       {:ok, ^issue} -> project_current(scope, issue, state, description)
       _changed -> {:error, :qa_linear_changed}
+    end
+  end
+
+  @spec confirm_attachment(map(), String.t(), String.t(), String.t()) :: :ok | {:error, atom()}
+  def confirm_attachment(scope, issue_id, attachment_id, asset) do
+    case graphql(scope, @attachment, %{id: attachment_id}) do
+      {:ok, %{"attachments" => %{"nodes" => [%{"id" => ^attachment_id, "url" => ^asset, "issue" => %{"id" => ^issue_id}}]}}} -> :ok
+      {:error, :qa_linear_unavailable} = error -> error
+      _unconfirmed -> {:error, :qa_attachment_unconfirmed}
     end
   end
 

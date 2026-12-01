@@ -161,7 +161,7 @@ defmodule SymphonyElixir.AssignedQAQueue do
     with {:ok, plan} <- AssignedQACLI.prepare_issue(workspace, jira),
          true <- scope_from(Config.settings!()) == scope,
          true <- not is_nil(scope.recorder) || {:error, :qa_recording_waiting},
-         {:ok, ready} <- Linear.project(scope, item, scope.progress, body(item, "Plan ready. Preparing recorded execution.")) do
+         {:ok, ready} <- project_recording(scope, item, workspace) do
       record(scope, ready, workspace, plan)
     else
       {:error, reason} -> blocked(scope, item, reason)
@@ -169,10 +169,20 @@ defmodule SymphonyElixir.AssignedQAQueue do
     end
   end
 
+  defp project_recording(scope, item, workspace) do
+    if AssignedQARecording.reserved?(workspace) do
+      {:ok, item}
+    else
+      Linear.project(scope, item, scope.progress, body(item, "Plan ready. Preparing recorded execution."))
+    end
+  end
+
   defp record(scope, item, workspace, plan) do
     with {:ok, result} <- AssignedQARecording.execute(scope.recorder, workspace, plan),
          true <- scope_from(Config.settings!()) == scope,
          {:ok, ^plan} <- AssignedQACLI.prepare_issue(workspace, plan["source"]["ticket"]),
+         :ok <- Linear.confirm_attachment(scope, item["id"], result.attachment_id, result.video),
+         true <- scope_from(Config.settings!()) == scope,
          {:ok, updated} <- Linear.project(scope, item, scope.review, body(item, review_body(result))) do
       {:ok, updated}
     else
@@ -214,7 +224,7 @@ defmodule SymphonyElixir.AssignedQAQueue do
 
   defp review_body(result) do
     summary = "Recorded QA awaits your review. #{result.cases} cases, #{result.failures} failed."
-    if result.video, do: summary <> "\n\n![QA recording (MP4)](#{result.video})", else: summary
+    summary <> "\n\n![QA recording (MP4)](#{result.video})"
   end
 
   defp message({:qa_profiles_unavailable, roles}) do
@@ -225,6 +235,8 @@ defmodule SymphonyElixir.AssignedQAQueue do
   defp message(:qa_recording_waiting), do: "Plan ready. Waiting for an enrolled interactive recording session."
   defp message(:invalid_private_qa_request), do: "Waiting for the private Jira, change and demo snapshot."
   defp message(:qa_recording_unconfirmed), do: "Blocked. The last recording attempt needs inspection before any replay."
+  defp message(:qa_attachment_unconfirmed), do: "Blocked. Linear did not find the verified QA video attached to this card."
+  defp message(:qa_linear_unavailable), do: "Waiting for Linear to respond so Symphony can verify the QA card."
   defp message(:qa_task_interrupted), do: "Blocked. The QA task was interrupted and will reconcile its saved state."
   defp message(_reason), do: "Blocked. Check the private QA run before retrying."
 
