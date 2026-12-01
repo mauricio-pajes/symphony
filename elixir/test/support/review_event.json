@@ -1,0 +1,13 @@
+{
+  "event": {
+    "id": "review-1",
+    "kind": "human",
+    "repository": "example/store",
+    "head": "head",
+    "author": "reviewer",
+    "ref": "https://github.com/example/store/pull/1#review-1",
+    "updated_at": "2026-11-30T12:00:00Z",
+    "body": "Control \u0000\u000b\u001b\u001f\n\t español 😀 <>& /"
+  },
+  "sha256": "b0ce0d2c75ed83914e9d3247428145e1ae278a81fd912c07224a48f8972ef21c"
+}
