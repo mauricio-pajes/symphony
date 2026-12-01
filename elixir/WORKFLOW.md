@@ -269,7 +269,8 @@ environment that can prove the criterion. Follow the target repository's demo an
   Export the cURL for the demonstrated request. Preserve its method, route, query, and body shape, and
   replace credentials or sensitive fixture values with environment references or placeholders.
 
-Use one visible cursor at a natural pace. In an API demo, keep the method, route, relevant inputs,
+Use one visible cursor at a natural pace. For isolated browser capture, render a white arrow with a dark outline
+at the browser's pointer events. In an API demo, keep the method, route, relevant inputs,
 actual send, HTTP status, and original JSON readable in the client. Scroll the native response at fixed
 zoom and pause on the changed field. Show the before and after for a persistent change when needed to
 prove it. Use safe fixtures and keep credentials out of the take. Use the real UI or the selected API

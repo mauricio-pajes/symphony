@@ -342,7 +342,8 @@ omit `issue_id`, and pin the same project and Human Review state. Configure
 `demo_runner` with the Bruno executor and set `frontend_runner` to a trusted
 absolute launcher for `test/support/frontend_demo/run.py`. That executor
 uses Node.js, Playwright with its video dependency, Chrome, Python and
-FFmpeg. It reuses the private Linear asset uploader. The launcher can set
+FFmpeg. It records headless Chrome and draws one white, dark-outlined
+arrow at the browser's pointer events. It reuses the private Linear asset uploader. The launcher can set
 `NODE_PATH` to the directory containing its installed `playwright` package.
 Set `queue_since` to an ISO 8601 timestamp when enabling an existing sandbox
 if older tickets should be kept out of the initial run.

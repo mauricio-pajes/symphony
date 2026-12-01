@@ -11,22 +11,16 @@ async function installRecordingCursor(page) {
   // Playwright videos capture page pixels, so paint the pointer where the
   // actual mouse events occurred. The overlay is transparent to input.
   await page.evaluate(() => {
-    const cursor = document.createElement("div");
+    const cursor = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     cursor.setAttribute("aria-hidden", "true");
-    cursor.style.cssText = "position:fixed;left:0;top:0;pointer-events:none;z-index:2147483647";
-    const arrow = document.createElement("div");
-    arrow.style.cssText = "width:19px;height:25px;background:#15372b";
-    arrow.style.clipPath = "polygon(0 0, 95% 64%, 57% 65%, 77% 95%, 57% 100%, 37% 71%, 10% 93%)";
-    const ring = document.createElement("div");
-    ring.style.cssText = "position:absolute;inset:-14px auto auto -14px;width:28px;height:28px;border:2px solid #117c57;border-radius:50%;opacity:0";
-    cursor.append(ring, arrow);
-    window.addEventListener("pointermove", ({ clientX, clientY }) => {
-      cursor.style.transform = `translate(${clientX}px, ${clientY}px)`;
-    }, true);
-    window.addEventListener("pointerdown", () => {
-      ring.animate([{ opacity: 1, transform: "scale(.5)" }, { opacity: 0, transform: "scale(1.5)" }], 480);
-    }, true);
+    cursor.setAttribute("viewBox", "0 0 24 30");
+    cursor.style.cssText = "position:fixed;left:0;top:0;width:23px;height:29px;pointer-events:none;z-index:2147483647;visibility:hidden";
+    cursor.innerHTML = '<path d="M2 2L2 24L8 18L13 28L18 25L13 16L22 16Z" fill="white" stroke="#111827" stroke-width="1.5" stroke-linejoin="round"/>';
     document.body.append(cursor);
+    window.addEventListener("pointermove", ({ clientX, clientY }) => {
+      cursor.style.visibility = "visible";
+      cursor.style.transform = `translate(${clientX - 2}px, ${clientY - 2}px)`;
+    }, true);
   });
 }
 
