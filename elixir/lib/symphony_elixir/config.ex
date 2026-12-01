@@ -118,7 +118,8 @@ defmodule SymphonyElixir.Config do
   def validate_settings(settings) do
     with :ok <- validate_tracker(settings.tracker),
          :ok <- SymphonyElixir.AgentRouting.validate_settings(settings),
-         :ok <- SymphonyElixir.InternalPilot.validate(settings) do
+         :ok <- SymphonyElixir.InternalPilot.validate(settings),
+         :ok <- SymphonyElixir.AssignedQAQueue.validate(settings) do
       SymphonyElixir.OperatorAccess.validate(settings)
     end
   end

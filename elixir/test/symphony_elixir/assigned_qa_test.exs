@@ -65,12 +65,20 @@ defmodule SymphonyElixir.AssignedQATest do
     assert {:ok, %{roles: [%{provider: :codex}, %{provider: :gemini}, %{provider: :claude}]}} =
              AssignedQACLI.run(["check", qa.workflow, qa.request_file])
 
-    assert {:ok, %{status: "awaiting_recording", path: plan, source_revision: revision}} =
-             AssignedQACLI.run(["prepare", qa.workflow, qa.request_file])
+    bound_request = Path.join(qa.workspace, "request.json")
+    write_private(bound_request, qa.request)
 
-    assert %{"source_revision" => ^revision, "evidence" => [], "analyses" => analyses} = plan |> File.read!() |> Jason.decode!()
+    assert {:ok, %{"status" => "awaiting_recording", "source_revision" => revision, "evidence" => [], "analyses" => analyses}} =
+             AssignedQACLI.prepare_issue(qa.workspace, qa.request.source.ticket)
+
+    assert File.regular?(Path.join(qa.workspace, "assigned-qa-plan.json"))
     assert Enum.map(analyses, & &1["phase"]) == ["diff", "plan", "audit"]
     assert {:error, :qa_plan_already_exists} = AssignedQACLI.run(["prepare", qa.workflow, qa.request_file])
+    assert {:ok, %{"source_revision" => ^revision}} = AssignedQACLI.prepare_issue(qa.workspace, qa.request.source.ticket)
+    assert {:error, :qa_source_unbound} = AssignedQACLI.prepare_issue(qa.workspace, "https://jira.example.test/browse/QA-2")
+
+    write_private(bound_request, put_in(qa.request, [:source, :deployed_build], "new-build"))
+    assert {:error, :qa_plan_conflict} = AssignedQACLI.prepare_issue(qa.workspace, qa.request.source.ticket)
   end
 
   test "blocks a changed provider identity and refuses to launch analysis", qa do
@@ -83,6 +91,9 @@ defmodule SymphonyElixir.AssignedQATest do
                %{provider: :gemini, reason: :available},
                %{provider: :claude, reason: :available}
              ]}} = AssignedQACLI.run(["prepare", qa.workflow, qa.request_file])
+
+    write_private(Path.join(qa.workspace, "request.json"), qa.request)
+    assert {:error, {:qa_profiles_unavailable, _roles}} = AssignedQACLI.prepare_issue(qa.workspace, qa.request.source.ticket)
 
     refute File.exists?(Path.join(qa.workspace, "assigned-qa-plan.json"))
   end

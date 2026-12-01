@@ -425,6 +425,8 @@ For enrolled project pilots, the selected Linear issue description includes a
 managed phase checklist and an excerpt of verified understanding after its Jira
 link. Symphony updates this section before starting each phase.
 
-Use the separate `assigned-qa` command for another engineer's ticket. Its
-private planning packet includes the candidate and original demo observations.
-Interactive QA evidence requires actual execution against the intended build.
+Use the opt-in `agent.assigned_qa` queue for another engineer's ticket.
+The daemon selects Todo and In Progress cards that carry the enrolled
+QA label in its configured Linear team and project. It reads the private
+request bound to the card's Jira link and requires a recorded receipt
+against the intended build before projecting Human Review.

@@ -158,6 +158,7 @@ defmodule SymphonyElixir.Config.Schema do
       field(:classify_scope_states, {:array, :string}, default: [])
       field(:jira_intake, :map)
       field(:internal_pilot, :map)
+      field(:assigned_qa, :map)
       field(:operator, :map)
       field(:headless_max_duration_ms, :integer)
       field(:claude_command, {:array, :string}, default: ["claude", "-p", "--verbose", "--output-format", "stream-json"])
@@ -180,6 +181,7 @@ defmodule SymphonyElixir.Config.Schema do
           :classify_scope_states,
           :jira_intake,
           :internal_pilot,
+          :assigned_qa,
           :operator,
           :headless_max_duration_ms,
           :claude_command,

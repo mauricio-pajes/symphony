@@ -31,6 +31,7 @@ test:
 
 project-checks:
 	cd support && python3 -B -m unittest -q test_provider_identity.py test_project_repository.py test_native_api_demo.py
+	python3 -B test/support/assigned_qa_pilot.py
 
 dialyzer:
 	$(MIX) deps.get

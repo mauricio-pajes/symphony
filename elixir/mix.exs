@@ -44,6 +44,10 @@ defmodule SymphonyElixir.MixProject do
           SymphonyElixir.InternalReviewMonitor,
           SymphonyElixir.InternalReadiness,
           SymphonyElixir.Linear.InternalPilot,
+          # Exercised by the built daemon and recorder fixture in test/support/assigned_qa_pilot.py.
+          SymphonyElixir.AssignedQAQueue,
+          SymphonyElixir.AssignedQARecording,
+          SymphonyElixir.Linear.AssignedQA,
           # Exercised by the built CLI and loopback tracker in test/support/operator_pilot.py.
           SymphonyElixir.OperatorCLI,
           SymphonyElixir.OperatorIntake,

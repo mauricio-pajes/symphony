@@ -20,6 +20,34 @@ defmodule SymphonyElixir.AssignedQACLI do
 
   def run(_args), do: {:error, @usage}
 
+  @doc "Prepares or reopens the private plan bound to a specific Linear QA card."
+  @spec prepare_issue(Path.t(), String.t()) :: {:ok, map()} | {:error, term()}
+  def prepare_issue(workspace, jira) do
+    with {:ok, request} <- private_request(Path.join(workspace, "request.json")),
+         {:ok, %{workspace: ^workspace, source: %{"ticket" => ^jira}} = context} <- context(request),
+         :ok <- ensure_plan(context) do
+      case private_document(Path.join(workspace, "assigned-qa-plan.json")) do
+        {:ok, %{"source_revision" => revision, "status" => "awaiting_recording"} = plan}
+        when revision == context.source_revision ->
+          {:ok, plan}
+
+        _invalid ->
+          {:error, :qa_plan_conflict}
+      end
+    else
+      {:ok, _unbound} -> {:error, :qa_source_unbound}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp ensure_plan(context) do
+    case run_action("prepare", context) do
+      {:ok, _plan} -> :ok
+      {:error, :qa_plan_already_exists} -> :ok
+      error -> error
+    end
+  end
+
   defp run_action("check", context) do
     with {:ok, decisions} <- AssignedQA.preflight(context) do
       roles = Enum.map(decisions, &%{phase: &1.phase, provider: &1.target.provider})
@@ -37,6 +65,7 @@ defmodule SymphonyElixir.AssignedQACLI do
              {:ok, packet} <- AssignedQA.prepare(context),
              staging = Path.join(lock, "plan.json"),
              :ok <- File.write(staging, Jason.encode_to_iodata!(packet), [:exclusive, :sync]),
+             :ok <- File.chmod(staging, 0o600),
              :ok <- File.rename(staging, path) do
           {:ok, %{status: packet.status, path: path, source_revision: packet.source_revision}}
         else
@@ -50,12 +79,20 @@ defmodule SymphonyElixir.AssignedQACLI do
   end
 
   defp private_request(path) do
+    with {:ok, request} <- private_document(path),
+         true <- Enum.sort(Map.keys(request)) == Enum.sort(@fields) do
+      {:ok, request}
+    else
+      _invalid -> {:error, :invalid_private_qa_request}
+    end
+  end
+
+  defp private_document(path) do
     with {:ok, uid} <- private_directory(Path.dirname(path)),
          {:ok, %File.Stat{type: :regular, uid: ^uid, links: 1, mode: mode, size: size}} <- File.lstat(path),
          true <- band(mode, 0o077) == 0 and size in 1..500_000,
          {:ok, raw} <- File.read(path),
-         {:ok, request} when is_map(request) <- Jason.decode(raw),
-         true <- Enum.sort(Map.keys(request)) == Enum.sort(@fields) do
+         {:ok, request} when is_map(request) <- Jason.decode(raw) do
       {:ok, request}
     else
       _invalid -> {:error, :invalid_private_qa_request}

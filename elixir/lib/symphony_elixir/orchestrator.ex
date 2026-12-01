@@ -7,7 +7,7 @@ defmodule SymphonyElixir.Orchestrator do
   require Logger
   import Bitwise, only: [<<<: 2]
 
-  alias SymphonyElixir.{AgentRunner, Config, InternalPilot, StatusDashboard, Tracker, Workspace}
+  alias SymphonyElixir.{AgentRunner, AssignedQAQueue, Config, InternalPilot, StatusDashboard, Tracker, Workspace}
   alias SymphonyElixir.OperatorIntake
   alias SymphonyElixir.Tracker.Issue
 
@@ -35,6 +35,7 @@ defmodule SymphonyElixir.Orchestrator do
       :tick_timer_ref,
       :tick_token,
       :internal_pilot,
+      :assigned_qa,
       :operator_enabled,
       task_supervisor: SymphonyElixir.TaskSupervisor,
       running: %{},
@@ -59,6 +60,7 @@ defmodule SymphonyElixir.Orchestrator do
     with {:ok, config} <- Config.settings(),
          {:ok, pilot} <- InternalPilot.open(config) do
       now_ms = System.monotonic_time(:millisecond)
+      assigned_qa = AssignedQAQueue.open(config)
 
       state = %State{
         poll_interval_ms: config.polling.interval_ms,
@@ -68,13 +70,14 @@ defmodule SymphonyElixir.Orchestrator do
         tick_timer_ref: nil,
         tick_token: nil,
         internal_pilot: pilot,
+        assigned_qa: assigned_qa,
         operator_enabled: is_map(config.agent.operator),
         task_supervisor: Keyword.get(opts, :task_supervisor, SymphonyElixir.TaskSupervisor),
         codex_totals: @empty_codex_totals,
         codex_rate_limits: nil
       }
 
-      if pilot, do: Process.flag(:trap_exit, true), else: run_terminal_workspace_cleanup()
+      if pilot || assigned_qa, do: Process.flag(:trap_exit, true), else: run_terminal_workspace_cleanup()
       {:ok, schedule_tick(state, 0)}
     else
       {:error, reason} -> {:stop, reason}
@@ -84,6 +87,11 @@ defmodule SymphonyElixir.Orchestrator do
   @impl true
   def terminate(_reason, %State{internal_pilot: %InternalPilot{} = pilot}) do
     _pilot = InternalPilot.stop(pilot, :pilot_daemon_stopped)
+    :ok
+  end
+
+  def terminate(_reason, %State{assigned_qa: %AssignedQAQueue{} = queue}) do
+    _queue = AssignedQAQueue.stop(queue)
     :ok
   end
 
@@ -133,6 +141,22 @@ defmodule SymphonyElixir.Orchestrator do
 
     notify_dashboard()
     {:noreply, state}
+  end
+
+  def handle_info({:assigned_qa_active, pid, item}, %State{assigned_qa: %{job: %Task{pid: pid}} = queue} = state) do
+    notify_dashboard()
+    {:noreply, put_assigned_qa(state, AssignedQAQueue.active(queue, item))}
+  end
+
+  def handle_info({ref, result}, %State{assigned_qa: %{job: %Task{ref: ref}} = queue} = state) do
+    Process.demonitor(ref, [:flush])
+    notify_dashboard()
+    {:noreply, put_assigned_qa(state, AssignedQAQueue.result(queue, result))}
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %State{assigned_qa: %{job: %Task{ref: ref}} = queue} = state) do
+    notify_dashboard()
+    {:noreply, put_assigned_qa(state, AssignedQAQueue.result(queue, :interrupted))}
   end
 
   def handle_info({ref, result}, %State{internal_pilot: %InternalPilot{} = pilot} = state)
@@ -285,6 +309,15 @@ defmodule SymphonyElixir.Orchestrator do
     %{state | internal_pilot: pilot, running: running, blocked: blocked, retry_attempts: retries}
   end
 
+  defp put_assigned_qa(state, queue) do
+    {running, blocked} = AssignedQAQueue.rows(queue)
+    %{state | assigned_qa: queue, running: running, blocked: blocked}
+  end
+
+  defp maybe_dispatch(%State{assigned_qa: %AssignedQAQueue{} = queue} = state) do
+    put_assigned_qa(state, AssignedQAQueue.poll(queue, Config.settings!(), state.task_supervisor))
+  end
+
   defp maybe_dispatch(%State{internal_pilot: %InternalPilot{} = pilot} = state) do
     put_internal_pilot(state, InternalPilot.poll(pilot, Config.settings!(), state.task_supervisor))
   end
@@ -298,6 +331,7 @@ defmodule SymphonyElixir.Orchestrator do
       |> reconcile_blocked_issues()
 
     with :ok <- Config.validate!(),
+         true <- is_nil(Config.settings!().agent.assigned_qa),
          {:ok, issues} <- Tracker.fetch_issues_by_states(Config.settings!().tracker.active_states),
          true <- available_slots(state) > 0 do
       choose_issues(issues, state)
@@ -977,7 +1011,9 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp do_dispatch_issue(%State{} = state, issue, attempt, preferred_worker_host) do
-    if Config.settings!().agent.internal_pilot do
+    agent = Config.settings!().agent
+
+    if agent.internal_pilot || agent.assigned_qa do
       state
     else
       dispatch_legacy_issue(state, issue, attempt, preferred_worker_host)

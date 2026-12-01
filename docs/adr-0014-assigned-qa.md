@@ -19,6 +19,13 @@ and isolated, read-only analysis runner for the three distinct contributors.
 Their outputs identify cases, review the change, and independently check
 coverage. Only observations from the interactive run establish what happened.
 
+Use the existing daemon poll and task supervisor for queued intake. Bind the
+QA label by UUID in a dedicated personal Linear project and team. Match the
+card's Jira link against the private request under its issue UUID before
+sending context to a provider. Recheck the current card before a tracker
+write. Keep one active task per queue and retry blocked prerequisites with
+backoff. The generic implementation dispatcher has no authority in this mode.
+
 Issue context and evidence are private artifacts. The original Jira ticket,
 pull request, shared collections, and deployment are read-only from the
 orchestration workflow. Stage or sandbox test fixtures can be exercised within
@@ -36,6 +43,14 @@ their status as blocked or not run. Bind evidence to the admitted candidate,
 recorded build, original demo, and approved case identifiers. Do not repeat
 interrupted writes automatically. Reobserve the build before accepting a
 recording and flag changes during verification.
+
+Use an operator-enrolled recorder with a pinned executable digest. Persist
+the source-bound recording reservation before launching the runner. Recover
+the runner's receipt by checking build identity, case coverage, video
+timestamp ranges, and the local MP4 hash and format. Send the personal card
+to Human Review after verifying the receipt and reobserving the current
+request. A blocked or interrupted attempt remains visible under its own
+card.
 
 ## Alternatives
 

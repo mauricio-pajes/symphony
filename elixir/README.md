@@ -782,12 +782,60 @@ restart recovery, readiness withdrawal and renewed Human Review.
 
 ### Assigned QA
 
-Use the on-demand planning entry point when you are reviewing another
-engineer's delivery. It uses the same enrolled profiles as internal project
-work and gives the diff analysis, scenario planning, and independent
-coverage audit to three distinct providers. It reads a private snapshot
-and produces an `awaiting_recording` packet for interactive execution.
+Use a dedicated Linear project when you are reviewing another engineer's
+delivery. Register a card in Todo with the `qa` label and put the Jira URL on
+the first line. Save the private request in the card UUID's workspace as
+`request.json`. Symphony claims one tagged card on its existing poll,
+confirms In Progress in Linear, and assigns diff analysis, scenario
+planning, and the independent coverage audit to the three enrolled agents.
 See [ADR 0014](../docs/adr-0014-assigned-qa.md).
+
+```yaml
+tracker:
+  kind: linear
+  project_slug: your-qa-project-slug
+  active_states: [Todo, In Progress]
+  terminal_states: [Human Review, Done, Canceled, Duplicate]
+agent:
+  assigned_qa:
+    team_id: team-uuid
+    label_id: qa-label-uuid
+    in_progress_state_id: in-progress-state-uuid
+    human_review_state_id: human-review-state-uuid
+    recorder:
+      path: /absolute/private/interactive-qa-runner
+      sha256: sha256-of-the-runner
+server:
+  host: 127.0.0.1
+```
+
+Run one daemon per QA project, with its own private workspace root and
+local port. Start it again to apply a change to the queue scope or
+recorder. A blocked card retains its explanation in Linear. An absent
+recorder leaves the prepared card waiting for an interactive session.
+
+The enrolled recorder runs in a private scratch directory. It receives the
+workspace path as its only argument and the bound plan as JSON on stdin.
+It should reproduce the cases in the original application or collection
+and save `assigned-qa.mp4` and an atomically written, mode `0600`
+`assigned-qa-receipt.json` at the workspace root. The receipt includes
+`source_revision`, `build_before`, `build_after`, `cursor_visible`,
+`video_sha256` and `cases`. Each case records the exact `criterion`,
+`outcome` (passed or failed), `observed`, `start_ms` and `end_ms`.
+Use `video_url` for a private Linear asset only when the recorder has
+confirmed that the stored asset matches the local video. The daemon
+checks the local MP4 with `ffprobe` and requires evidence for each criterion
+before moving the personal card to Human Review. It preserves failures
+in the result for human review.
+
+The recorder needs an authenticated desktop session and the intended test
+fixtures. The daemon reserves the recording before invoking it. A restart
+can recover an existing valid receipt. An interrupted recording without
+a valid receipt waits for inspection of the fixture and any partial
+effects before another attempt.
+
+Use the on-demand commands below for private preparation and profile
+diagnostics.
 
 ```bash
 ./bin/symphony assigned-qa check /absolute/private/WORKFLOW.md /absolute/private/request.json
@@ -813,11 +861,8 @@ snapshot. Keep credentials, tokens, and customer records out of these inputs.
 model. `prepare` also checks identities immediately before each model call.
 The command accepts local, test, sandbox, and staging environments.
 
-The current entry point ends at the interactive handoff. To collect recorded
-evidence, an authenticated desktop executor needs access to the same client,
-collection or screen and the intended test fixtures. Keep blocked cases
-explicit, and confirm the build before comparing the recorded result to
-the expected outcome. A plan or the author's demo is review input.
+The on-demand planning command produces an `awaiting_recording` packet.
+The daemon uses the same packet when the tagged queue is enabled.
 
 ### Minimal workflow example
 
